@@ -472,6 +472,7 @@ with the Qwen-family models only.
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--nano-auto-save-cache SECONDS` | off | Writes the prompt cache after this idle time and before the server stops, not after every request. See [Prompt caching](#prompt-caching). |
+| `--nano-keep-cache-on-unload` | off | Keeps the prompt cache in RAM while no model is loaded; the next load of the same model takes it back. See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -714,6 +715,16 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   the server cleanly, like SIGTERM: the request in progress ends, the cache is written, then the server exits; on
   Windows a closing console window leaves the write little time, so stop it with Ctrl+C. A crash or a kill loses
   what changed since the last write.
+- `--nano-keep-cache-on-unload` keeps the prompt cache in RAM when the model is unloaded (`POST /api/unload` or
+  `--auto-unload`): every slot's saved state is parked with its context checkpoints beside the parked conversations,
+  and the model's VRAM and weights are freed as before. The next load takes the set back instead of reading
+  `--prompt-cache` when the model file, `--ctx`, `--kv`, `--ctx-checkpoints`, `--checkpoint-min-step` and the other
+  layout settings are the same (`--cache-ram`, `--threads`, `--chunk` and sampling may differ: the current
+  `--cache-ram` applies to the set as it goes back in); any other load drops it with a line naming the first setting
+  that differs. The conversations resume as if the model had stayed loaded, and a request that keeps only an
+  earlier part of a conversation resumes from its checkpoint once that conversation's state is taken back. Without
+  the flag an unload drops everything, as before. Nothing survives the process: for a restart there is
+  `--prompt-cache`.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Context checkpoints
@@ -735,7 +746,8 @@ part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints
   rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
   `--checkpoint-min-step` below `--chunk` gives one every chunk.
 - Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
-  pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet.
+  pipelined prefill takes none). Not saved to disk (`--prompt-cache`, slot files) yet; `--nano-keep-cache-on-unload`
+  keeps them in RAM across an unload, beside their conversation's parked state.
 
 ### Slot save and restore
 
