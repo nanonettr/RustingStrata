@@ -471,8 +471,8 @@ with the Qwen-family models only.
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
-| `--nano-auto-save-cache SECONDS` | off | Writes the prompt cache after this idle time and before the server stops, not after every request. See [Prompt caching](#prompt-caching). |
-| `--nano-keep-cache-on-unload` | off | Keeps the prompt cache in RAM while no model is loaded; the next load of the same model takes it back. See [Prompt caching](#prompt-caching). |
+| `--nano-auto-save-cache SECONDS` | off | Writes the prompt cache after this idle time, before the server stops and before a kept cache is dropped for another model — never at an unload. See [Prompt caching](#prompt-caching). |
+| `--nano-keep-cache-on-unload` | off | Keeps the prompt cache in RAM while no model is loaded, across an unload or a model switch; the next load of the same model takes it back. See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -709,22 +709,27 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
 - `--nano-auto-save-cache SECONDS` defers the writes of `--prompt-cache`; nothing is written while a chat request
-  runs. The file is written once no chat request came for SECONDS and something changed, and once before the server
-  stops or another model loads (an unload included). `0` keeps only those last writes. Without the flag the file is
-  written after every request that saved a state and after every park. Under the flag Ctrl+C (and Ctrl+Break) stop
-  the server cleanly, like SIGTERM: the request in progress ends, the cache is written, then the server exits; on
-  Windows a closing console window leaves the write little time, so stop it with Ctrl+C. A crash or a kill loses
-  what changed since the last write.
+  runs. The file is written at exactly three moments: once no chat request came for SECONDS and something changed
+  (a cache kept across an unload included, while no model is loaded); before the server stops; and once before a
+  prompt cache kept across an unload is dropped because another model (or another `--ctx`, `--kv`, ...) loads — to
+  the file of the model it came from, which the next load then reads as before. An unload writes nothing: with
+  `--nano-keep-cache-on-unload` the cache stays in RAM until one of those moments; without it, what changed since
+  the last write is lost at an unload, as the model's whole cache is. `0` keeps only the last two moments. Without
+  the flag the file is written after every request that saved a state and after every park. Under the flag Ctrl+C
+  (and Ctrl+Break) stop the server cleanly, like SIGTERM: the request in progress ends, the cache is written, then
+  the server exits; on Windows a closing console window leaves the write little time, so stop it with Ctrl+C. A
+  crash or a kill loses what changed since the last write.
 - `--nano-keep-cache-on-unload` keeps the prompt cache in RAM when the model is unloaded (`POST /api/unload` or
-  `--auto-unload`): every slot's saved state is parked with its context checkpoints beside the parked conversations,
-  and the model's VRAM and weights are freed as before. The next load takes the set back instead of reading
-  `--prompt-cache` when the model file, `--ctx`, `--kv`, `--ctx-checkpoints`, `--checkpoint-min-step` and the other
-  layout settings are the same (`--cache-ram`, `--threads`, `--chunk` and sampling may differ: the current
-  `--cache-ram` applies to the set as it goes back in); any other load drops it with a line naming the first setting
-  that differs. The conversations resume as if the model had stayed loaded, and a request that keeps only an
-  earlier part of a conversation resumes from its checkpoint once that conversation's state is taken back. Without
-  the flag an unload drops everything, as before. Nothing survives the process: for a restart there is
-  `--prompt-cache`.
+  `--auto-unload`) or another model is loaded: every slot's saved state is parked with its context checkpoints
+  beside the parked conversations, and the model's VRAM and weights are freed as before. The next load takes the
+  set back instead of reading `--prompt-cache` when the model file, `--ctx`, `--kv`, `--ctx-checkpoints`,
+  `--checkpoint-min-step` and the other layout settings are the same (`--cache-ram`, `--threads`, `--chunk` and
+  sampling may differ: the current `--cache-ram` applies to the set as it goes back in), writing nothing; any other
+  load drops it with a line naming the first setting that differs — under `--nano-auto-save-cache`, after one write
+  to the file of the model it came from. The conversations resume as if the model had stayed loaded, and a request
+  that keeps only an earlier part of a conversation resumes from its checkpoint once that conversation's state is
+  taken back. Without the flag an unload drops everything, as before. Nothing survives the process: for a restart
+  there is `--prompt-cache`.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Context checkpoints
