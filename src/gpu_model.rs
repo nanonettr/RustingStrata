@@ -359,8 +359,11 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// rows of its positions in each attention layer.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
+/// `checkpoints`: the context checkpoints that lie within this state (`--nano-keep-cache-on-unload` parks a slot with
+/// them). They count as checkpoints towards `cache_ram`, not as part of the parked state (`bytes`), and a slot that
+/// takes the state back (`unpark`) takes them back with it: their K/V rows are the first rows of the state's.
 #[derive(Clone)]
-struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, cvec: bool }
+struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, cvec: bool, checkpoints: Vec<Checkpoint> }
 
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
@@ -368,6 +371,8 @@ struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
 
 impl Parked {
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| p.slot.iter().chain(&p.kv)).map(Vec::len).sum() }
+    /// The host memory of the checkpoints beside the state.
+    fn checkpoint_bytes(&self) -> usize { self.checkpoints.iter().map(Checkpoint::bytes).sum() }
 
     /// Whether two states hold the same buffers. A draft head present or set aside changes which the model has, so a
     /// state parked with one must not replace or shadow a state parked without it. Slot buffers are whole copies and
@@ -923,6 +928,30 @@ impl Checkpoint {
 
     /// The host memory it holds, in bytes.
     fn bytes(&self) -> usize { self.parts.iter().flat_map(|p| &p.data).map(Vec::len).sum::<usize>() + 4 * self.ids.len() }
+}
+
+/// A prompt cache kept in host RAM while no model is loaded (`--nano-keep-cache-on-unload`): the parked states
+/// with the checkpoints beside them, under the identity they were taken in (`GpuModel::retained_identity`). It is the
+/// server's, not a model's: the next load takes it back when its identity is the same (`GpuModel::load_retained`),
+/// and drops it otherwise. Cloning copies the states; the server hands it over with `Option::take`.
+#[derive(Clone)]
+pub struct Retained { fields: Vec<(&'static str, Vec<u8>)>, parked: Vec<Parked> }
+
+impl Retained {
+    /// The first field in which `fields` (a load's `retained_identity`) differs from the one the set was taken in;
+    /// `None` when the load is the same.
+    pub fn first_difference(&self, fields: &[(&'static str, Vec<u8>)]) -> Option<&'static str> {
+        let n = self.fields.len().min(fields.len());
+        for i in 0..n {
+            if self.fields[i] != fields[i] { return Some(self.fields[i].0); }
+        }
+        self.fields.get(n).or_else(|| fields.get(n)).map(|(name, _)| *name)
+    }
+
+    /// The states in the set, the context checkpoints beside them, and the host memory of both.
+    pub fn states(&self) -> usize { self.parked.len() }
+    pub fn checkpoints(&self) -> usize { self.parked.iter().map(|p| p.checkpoints.len()).sum() }
+    pub fn bytes(&self) -> usize { self.parked.iter().map(|p| p.bytes() + p.checkpoint_bytes()).sum() }
 }
 
 // Design note, keeping checkpoints over a restart (not implemented): they would be a section after the `Parked`
@@ -4698,10 +4727,17 @@ impl<'a> GpuModel<'a> {
         self.parked.iter().map(Parked::bytes).sum::<usize>() + self.all_checkpoint_bytes()
     }
 
-    /// The context checkpoints of every slot, the `sys` entries not counted.
+    /// The context checkpoints of every slot and those beside the parked states, the `sys` entries not counted.
     fn all_checkpoint_bytes(&self) -> usize {
-        self.seqs.iter().flat_map(|q| &q.checkpoints).chain(self.checkpoints.iter())
+        self.seqs.iter().flat_map(|q| &q.checkpoints).chain(self.checkpoints.iter()).chain(self.parked.iter().flat_map(|p| &p.checkpoints))
             .filter(|c| !c.sys).map(Checkpoint::bytes).sum()
+    }
+
+    /// The oldest checkpoint beside a parked state (that of the least recently parked conversation first) and the
+    /// bytes it held: the first to go when a checkpoint must go, as its conversation is the least recently used.
+    fn take_oldest_parked_checkpoint(&mut self) -> Option<usize> {
+        let p = self.parked.iter_mut().rev().find(|p| !p.checkpoints.is_empty())?;
+        Some(p.checkpoints.remove(0).bytes())
     }
 
     /// Drop the oldest context checkpoint (the `sys` entry stays) and return the bytes it held.
@@ -4717,9 +4753,10 @@ impl<'a> GpuModel<'a> {
         Some(self.seqs[s].checkpoints.remove(i).bytes())
     }
 
-    /// The oldest checkpoint to drop for a full share: the current slot's first, else the one of the slot that was
-    /// made current least recently (an idle slot before one answering a request).
+    /// The oldest checkpoint to drop for a full share: one beside a parked state first, else the current slot's, else
+    /// the one of the slot that was made current least recently (an idle slot before one answering a request).
     fn take_oldest_checkpoint_anywhere(&mut self) -> Option<usize> {
+        if let Some(b) = self.take_oldest_parked_checkpoint() { return Some(b); }
         if let Some(b) = self.take_oldest_checkpoint() { return Some(b); }
         let s = (0..self.seqs.len()).filter(|&s| self.seqs[s].checkpoints.iter().any(|c| !c.sys))
             .min_by_key(|&s| self.slot_used.get(s).copied().unwrap_or(0))?;
@@ -4866,7 +4903,20 @@ impl<'a> GpuModel<'a> {
             parts.push(PartCopy { ple_prev: q.saved_ple_prev, slot, kv });
             p = q.next.as_deref();
         }
-        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, cvec: self.saved_cvec }))
+        Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, cvec: self.saved_cvec, checkpoints: vec![] }))
+    }
+
+    /// The slot's context checkpoints that lie within its saved state: the state's own (owner and control vector),
+    /// at or before its position, continuing its tokens. Taken out of the live list (`park_all_slots`).
+    fn take_saved_checkpoints(&mut self) -> Vec<Checkpoint> {
+        let (n, own, cv) = (self.saved_pos, self.saved_owner, self.saved_cvec);
+        let mut taken = vec![];
+        let mut kept = vec![];
+        for c in std::mem::take(&mut self.checkpoints) {
+            if !c.sys && c.owner == own && c.cvec == cv && c.n() <= n && self.saved_ids.starts_with(&c.ids) { taken.push(c) } else { kept.push(c) }
+        }
+        self.checkpoints = kept;
+        taken
     }
 
     fn insert_parked(&mut self, mut pk: Parked) {
@@ -4880,13 +4930,14 @@ impl<'a> GpuModel<'a> {
         self.prompt_cache_dirty = true;
         // The parked conversations and the context checkpoints share `cache_ram`, and a parked state is a whole
         // conversation where a checkpoint is one position of one: when a parked state needs room, the oldest
-        // checkpoint goes first (the current slot's, then the least recently used slot's), a parked state last.
+        // checkpoint goes first (beside the least recently parked state, then the current slot's, then the least
+        // recently used slot's), a parked state last, with the checkpoints beside it.
         let (mut dropped, mut total) = (0, self.host_states_bytes());
         while total > self.cache_ram {
             match self.take_oldest_checkpoint_anywhere() { Some(b) => { total -= b; dropped += 1; } None => break }
         }
         while total > self.cache_ram {
-            match self.parked.pop() { Some(p) => { total -= p.bytes(); dropped += 1; } None => break }
+            match self.parked.pop() { Some(p) => { total -= p.bytes() + p.checkpoint_bytes(); dropped += 1; } None => break }
         }
         crate::detail!("park: {} states, {total} of {} B, {dropped} evicted", self.parked.len(), self.cache_ram);
     }
@@ -4927,6 +4978,33 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// `--nano-keep-cache-on-unload`: before the model goes, park the saved state of every slot as `park` does (a
+    /// host copy with its K/V rows; nothing when `cache_ram` cannot hold it) and move the context checkpoints within
+    /// it beside it; `take_retained` then hands the set to the server. `finish` may have parked the current slot's
+    /// state already: its checkpoints go beside that copy. Nothing is written per slot, only by the one
+    /// `persist_parked` at the end. Each slot becomes current in turn.
+    pub fn park_all_slots(&mut self) -> anyhow::Result<()> {
+        for s in 0..self.slots() {
+            self.use_slot(s);
+            let checkpoints = self.take_saved_checkpoints();
+            match self.parked.iter().position(|p| !p.sys && p.owner == self.saved_owner && p.cvec == self.saved_cvec && p.ids == self.saved_ids) {
+                Some(i) => self.parked[i].checkpoints.extend(checkpoints),
+                None => if let Some(mut pk) = self.snapshot_saved(self.cache_ram)? {
+                    pk.checkpoints = checkpoints;
+                    self.insert_parked(pk);
+                },
+            }
+        }
+        self.persist_parked();
+        Ok(())
+    }
+
+    /// `--nano-keep-cache-on-unload`: the parked states leave the model with the identity they were taken in, for
+    /// the server to keep (`Retained`) while no model is loaded. After `park_all_slots`.
+    pub fn take_retained(&mut self) -> Retained {
+        Retained { fields: self.retained_identity(), parked: std::mem::take(&mut self.parked) }
+    }
+
     fn persist_parked(&mut self) {
         if self.prompt_cache_deferred { return; }
         if self.prompt_cache_path.is_some() {
@@ -4965,35 +5043,34 @@ impl<'a> GpuModel<'a> {
     /// context/chunk, MTP draft length, part layout and row widths. Hashed with FNV-1a (stable across Rust releases,
     /// unlike `DefaultHasher`). A width match alone (q4 vs turbo4) is not compatibility.
     fn prompt_cache_identity(&self) -> Vec<u8> {
+        self.identity_fields().into_iter().flat_map(|(_, b)| b).collect()
+    }
+
+    /// The bytes of `prompt_cache_identity` in named fields, in order, so a retained prompt cache can say which one
+    /// differs from a load (`Retained::first_difference`).
+    fn identity_fields(&self) -> Vec<(&'static str, Vec<u8>)> {
         let c = &self.m.cfg;
-        let mut b = Vec::new();
-        b.extend_from_slice(&PROMPT_CACHE_VERSION.to_le_bytes());
-        b.extend_from_slice(&(c.arch.len() as u32).to_le_bytes());
+        let mut f: Vec<(&'static str, Vec<u8>)> = vec![];
+        f.push(("format version", PROMPT_CACHE_VERSION.to_le_bytes().to_vec()));
+        let mut b = (c.arch.len() as u32).to_le_bytes().to_vec();
         b.extend_from_slice(c.arch.as_bytes()); // arch string
+        f.push(("architecture", b));
         // GGUF header identity includes every shard's header and file size. It is a cheap guard, not a proof
         // that tensor payloads match; full weight hashing remains too expensive on the load path.
         let (model_size, model_header_hash) = self.m.w.g.header_hash();
-        b.extend_from_slice(&model_size.to_le_bytes());
-        b.extend_from_slice(&model_header_hash.to_le_bytes());
-        b.extend_from_slice(&(c.n_layer as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_embd as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_head as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_head_kv as u32).to_le_bytes());
-        b.extend_from_slice(&(c.head_dim as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_vocab as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_rot as u32).to_le_bytes());
-        b.extend_from_slice(&(c.ssm_d_inner as u32).to_le_bytes());
-        b.extend_from_slice(&(c.ssm_d_state as u32).to_le_bytes());
-        b.extend_from_slice(&(c.n_nextn as u32).to_le_bytes());
-        b.extend_from_slice(&(self.kv_kind.0.len() as u32).to_le_bytes());
+        f.push(("model file", [model_size.to_le_bytes(), model_header_hash.to_le_bytes()].concat()));
+        f.push(("model config", [c.n_layer as u32, c.n_embd as u32, c.n_head as u32, c.n_head_kv as u32, c.head_dim as u32, c.n_vocab as u32,
+            c.n_rot as u32, c.ssm_d_inner as u32, c.ssm_d_state as u32, c.n_nextn as u32].iter().flat_map(|v| v.to_le_bytes()).collect()));
+        let mut b = (self.kv_kind.0.len() as u32).to_le_bytes().to_vec();
         b.extend_from_slice(self.kv_kind.0.as_bytes());
         b.extend_from_slice(&(self.kv_kind.1.len() as u32).to_le_bytes());
         b.extend_from_slice(self.kv_kind.1.as_bytes());
-        b.extend_from_slice(&(self.ctx as u32).to_le_bytes());
+        f.push(("kv mode", b));
+        f.push(("context", (self.ctx as u32).to_le_bytes().to_vec()));
         #[cfg(feature = "cvec")]
-        if let Some(cv) = &self.cvec { b.extend_from_slice(&cv.digest.to_le_bytes()); }
+        if let Some(cv) = &self.cvec { f.push(("control vector", cv.digest.to_le_bytes().to_vec())); }
         // A replacement adapter can have exactly the same shapes. Read its weights only on first cache use.
-        b.extend_from_slice(self.adapter_identity.get_or_init(|| {
+        f.push(("adapter", self.adapter_identity.get_or_init(|| {
             let mut b = Vec::new();
             b.extend_from_slice(&(self.m.loras.len() as u32).to_le_bytes());
             for lora in &self.m.loras {
@@ -5015,18 +5092,30 @@ impl<'a> GpuModel<'a> {
                 }
             }
             b
-        }));
+        }).clone()));
 
         let mut p = Some(self);
+        let mut layout = Vec::new();
         while let Some(q) = p {
-            b.extend_from_slice(&(q.layers.len() as u32).to_le_bytes());
-            b.extend_from_slice(&(q.kv_bufs().len() as u32).to_le_bytes());
+            layout.extend_from_slice(&(q.layers.len() as u32).to_le_bytes());
+            layout.extend_from_slice(&(q.kv_bufs().len() as u32).to_le_bytes());
             for (buf, rows) in q.kv_bufs() {
-                b.extend_from_slice(&((buf.len() / rows) as u32).to_le_bytes());
+                layout.extend_from_slice(&((buf.len() / rows) as u32).to_le_bytes());
             }
             p = q.next.as_deref();
         }
-        b
+        f.push(("part layout", layout));
+        f
+    }
+
+    /// What a retained prompt cache (`Retained`) must share with a load to be taken back: the prompt cache's
+    /// identity and what a context checkpoint is (`--ctx-checkpoints`, `--checkpoint-min-step`). Not `--cache-ram`
+    /// (the set goes back in under the new budget), `--threads`, `--chunk` or the sampling.
+    fn retained_identity(&self) -> Vec<(&'static str, Vec<u8>)> {
+        let mut f = self.identity_fields();
+        f.push(("ctx-checkpoints", (self.ck_max as u32).to_le_bytes().to_vec()));
+        f.push(("checkpoint-min-step", (self.ck_step as u32).to_le_bytes().to_vec()));
+        f
     }
 
     fn prompt_cache_fingerprint(&self) -> u64 {
@@ -5112,17 +5201,7 @@ impl<'a> GpuModel<'a> {
 
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
-        ensure!(self.stream.is_none(), "--prompt-cache is not supported with dense layer streaming");
-        ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
-        ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
-        ensure!(!path.is_dir(), "{}: is a directory", path.display());
-        if let Some(parent) = path.parent()
-            && !parent.as_os_str().is_empty()
-            && parent.exists()
-            && !parent.is_dir()
-        {
-            bail!("{}: parent path {} is not a directory", path.display(), parent.display());
-        }
+        self.check_prompt_cache_path(path)?;
         if !path.exists() {
             self.prompt_cache_path = Some(path.to_path_buf());
             return Ok(());
@@ -5145,6 +5224,47 @@ impl<'a> GpuModel<'a> {
                 path.display()
             );
         }
+        Ok(())
+    }
+
+    /// Whether `path` can hold the prompt cache: not under dense streaming or `--rpc`, not a directory, and its
+    /// parent one.
+    fn check_prompt_cache_path(&self, path: &std::path::Path) -> anyhow::Result<()> {
+        ensure!(self.stream.is_none(), "--prompt-cache is not supported with dense layer streaming");
+        ensure!(self.rpc.is_empty(), "--prompt-cache does not work with --rpc");
+        ensure!(!path.as_os_str().is_empty(), "prompt cache path is empty");
+        ensure!(!path.is_dir(), "{}: is a directory", path.display());
+        if let Some(parent) = path.parent()
+            && !parent.as_os_str().is_empty()
+            && parent.exists()
+            && !parent.is_dir()
+        {
+            bail!("{}: parent path {} is not a directory", path.display(), parent.display());
+        }
+        Ok(())
+    }
+
+    /// `--nano-keep-cache-on-unload`: take a retained set back (`Retained`; the caller compared the identities with
+    /// `first_difference`): its states go in as `load_prompt_cache` reads them, oldest first, so the current
+    /// `cache_ram` applies; `path`, if any, is where the later writes go. The file is not read: the set left a model
+    /// of this process later than anything on disk was written. Nothing comes back when the set is empty.
+    pub fn load_retained(&mut self, path: Option<&std::path::Path>, r: &mut Retained) -> anyhow::Result<()> {
+        if let Some(path) = path {
+            self.check_prompt_cache_path(path)?;
+            self.prompt_cache_path = Some(path.to_path_buf());
+        }
+        let (mut tokens, mut bytes, mut checkpoints) = (0, 0, 0);
+        for pk in std::mem::take(&mut r.parked).into_iter().rev() {
+            tokens += pk.ids.len();
+            bytes += pk.bytes();
+            checkpoints += pk.checkpoints.len();
+            self.insert_parked(pk);
+        }
+        self.prompt_cache_dirty = false;
+        if self.parked.is_empty() { return Ok(()); }
+        crate::say!("warm start: took back {} state(s) kept across the unload ({tokens} tokens, {:.1} MB{checkpoints})",
+            self.parked.len(), bytes as f64 / 1048576.0,
+            checkpoints = if checkpoints > 0 { format!(", {checkpoints} context checkpoints beside them") } else { String::new() });
         Ok(())
     }
 
@@ -5229,7 +5349,7 @@ impl<'a> GpuModel<'a> {
                 }
                 parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
             }
-            loaded.push(Parked { ids, owner, parts, sys, cvec });
+            loaded.push(Parked { ids, owner, parts, sys, cvec, checkpoints: vec![] });
 
         }
         Ok(loaded)
@@ -5247,7 +5367,7 @@ impl<'a> GpuModel<'a> {
             let kv = k.kv.iter().zip(q.kv_bufs()).map(|(d, (b, r))| d[..b.len() / r * n].to_vec()).collect();
             PartCopy { ple_prev: c.ple_prev, slot: c.data.clone(), kv }
         }).collect();
-        Ok(Some(Parked { ids: s.ids.clone(), owner: pk.owner, parts, sys: false, cvec: s.cvec }))
+        Ok(Some(Parked { ids: s.ids.clone(), owner: pk.owner, parts, sys: false, cvec: s.cvec, checkpoints: vec![] }))
     }
 
     /// Write slot `s`'s saved state (its cached prompt) to `path` (`serve --slot-save-path`); returns its tokens and
@@ -5302,10 +5422,13 @@ impl<'a> GpuModel<'a> {
 
     /// Make parked state `i` the saved state and return to it; the saved state is parked in its place.
     fn unpark(&mut self, i: usize) -> anyhow::Result<()> {
-        let p = self.parked.remove(i);
+        let mut p = self.parked.remove(i);
         // The parked state's K/V rows replace the slot's: the checkpoints' rows are gone with the states they name.
         self.checkpoints.clear();
         self.park_conversation()?;
+        // The checkpoints beside the state name positions within it, so its rows are theirs: they are this slot's
+        // now (none unless the state was parked with them, `park_all_slots`).
+        let checkpoints = std::mem::take(&mut p.checkpoints);
         self.kv_need(self.cur, p.ids.len())?;
         // A slot that never saved has no buffers to take the state yet.
         if self.saved.is_empty() { self.save_state()?; }
@@ -5319,6 +5442,7 @@ impl<'a> GpuModel<'a> {
             (m.saved_pos, m.saved_ple_prev, m.saved_ids, m.saved_owner, m.saved_cvec) = (p.ids.len(), c.ple_prev, p.ids.clone(), p.owner, p.cvec);
             q = m.next.as_deref_mut();
         }
+        self.checkpoints = checkpoints;
         self.reply_kept = false;
         self.restore_state()
     }
@@ -8016,7 +8140,7 @@ mod tests {
         // `kv` is each copy's length in bytes, as `snapshot_saved` writes it (`one row per token`).
         let parked = |ids: usize, slot: &[usize], kv: &[usize]| super::Parked { ids: vec![0; ids], owner: 0, sys: false, cvec: false,
             parts: vec![super::PartCopy { ple_prev: [0, 0], slot: slot.iter().map(|&n| vec![0u8; n]).collect(),
-                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }] };
+                kv: kv.iter().map(|&n| vec![0u8; n]).collect() }], checkpoints: vec![] };
         let base = parked(10, &[4], &[80]);
         assert!(base.same_shape(&parked(20, &[4], &[160])), "the same row width at twice the tokens is one shape");
         assert!(!base.same_shape(&parked(10, &[4], &[80, 80])), "a KV buffer the head set aside changes the shape");
