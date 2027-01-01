@@ -1099,6 +1099,10 @@ pub struct GpuModel<'a> {
     /// Whether any `parked` state was saved to disk since the last successful write; `save_prompt_cache` skips a
     /// no-op rewrite when this is false.
     pub prompt_cache_dirty: bool,
+    /// `--nano-auto-save-cache` (the server's policy): `persist_parked` and `sync_saved_to_prompt_cache` only mark
+    /// `prompt_cache_dirty`, and the server writes through `save_prompt_cache_deferred` once no chat request ran
+    /// for a while and before the model goes. Off (upstream): written where the state changes.
+    pub prompt_cache_deferred: bool,
     adapter_identity: std::sync::OnceLock<Vec<u8>>,
     ctx: usize,
     pub pos: usize,
@@ -2900,7 +2904,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
-                      kv_kind: kv_kind(), prompt_cache_dirty: false, adapter_identity: Default::default() })
+                       kv_kind: kv_kind(), prompt_cache_dirty: false, prompt_cache_deferred: false, adapter_identity: Default::default() })
     }
 
     /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
@@ -4924,6 +4928,7 @@ impl<'a> GpuModel<'a> {
     }
 
     fn persist_parked(&mut self) {
+        if self.prompt_cache_deferred { return; }
         if self.prompt_cache_path.is_some() {
             if let Err(e) = self.save_prompt_cache() {
                 crate::say!("warning: could not save prompt cache: {e:#}");
@@ -4951,7 +4956,7 @@ impl<'a> GpuModel<'a> {
             let stash = self.stash_parked(&pk)?.filter(|st| st.bytes() + pk.bytes() <= self.cache_ram);
             self.insert_parked(pk);
             if let Some(st) = stash { self.insert_parked(st); }
-            self.save_prompt_cache()?;
+            if !self.prompt_cache_deferred { self.save_prompt_cache()?; }
         }
         Ok(())
     }
@@ -5041,6 +5046,15 @@ impl<'a> GpuModel<'a> {
         if result.is_ok() { self.prompt_cache_dirty = false; }
         result
 
+    }
+
+    /// `--nano-auto-save-cache`: the write the server owes (after a while without a chat request, before the model
+    /// goes): whether a file was written. Nothing when the policy is off, nothing changed since the last write, or
+    /// no state is parked.
+    pub fn save_prompt_cache_deferred(&mut self) -> anyhow::Result<bool> {
+        if !self.prompt_cache_deferred || !self.prompt_cache_dirty { return Ok(false); }
+        self.save_prompt_cache()?;
+        Ok(!self.prompt_cache_dirty)
     }
 
     /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory

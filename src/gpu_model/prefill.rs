@@ -2975,6 +2975,57 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
+    /// `--nano-auto-save-cache`: with the policy on, a prefill that saves a state and a park only mark the cache
+    /// dirty; the server's write (`save_prompt_cache_deferred`) writes once, and not again until something changed.
+    /// The parked states serve the next turns meanwhile, and what the write holds serves a restart. With the policy
+    /// off the file is written where the state changes, as before, and the server's write is not its business.
+    #[test]
+    fn a_deferred_prompt_cache_is_written_only_when_the_server_asks() {
+        let path = write_tiny_mtp_gguf("pc_deferred", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_deferred_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("deferred.stratapc");
+        {
+            let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+            (gm.short, gm.cache_ram, gm.prompt_cache_deferred) = (1, 8 << 20, true);
+            gm.load_prompt_cache(&file).unwrap();
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4], 0, 3).unwrap();
+            assert_eq!(reused, 0);
+            assert!(!file.exists(), "a prefill that saved a state must not write under the policy");
+            assert!(gm.prompt_cache_dirty);
+            let (_, reused) = gm.prefill_cached(&[7, 8, 9, 10], 0, 3).unwrap();   // another conversation: the first is parked
+            assert_eq!(reused, 0);
+            assert!(!file.exists(), "a park must not write under the policy");
+            assert_eq!(gm.parked.len(), 2);
+            assert!(gm.save_prompt_cache_deferred().unwrap(), "the server's write writes once");
+            assert!(file.exists());
+            assert!(!gm.prompt_cache_dirty);
+            std::fs::remove_file(&file).unwrap();
+            assert!(!gm.save_prompt_cache_deferred().unwrap(), "nothing changed: no second write");
+            assert!(!file.exists());
+            let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6], 0, 5).unwrap();
+            assert_eq!(reused, 3, "the parked state (the first turn's kept tokens) serves the next turn as before");
+            assert!(!file.exists(), "the write is still deferred after a change");
+            assert!(gm.save_prompt_cache_deferred().unwrap());
+        }
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        (gm.short, gm.cache_ram) = (1, 8 << 20);
+        gm.load_prompt_cache(&file).unwrap();
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7], 0, 6).unwrap();
+        assert_eq!(reused, 5, "the deferred write holds the last turn's kept tokens");
+        // The policy off (upstream): written at once, and the server's write has nothing to do.
+        std::fs::remove_file(&file).unwrap();
+        let mut gm = GpuModel::load(&m, StubBackend::new(), 64, 4, 0, 0).unwrap();
+        (gm.short, gm.cache_ram) = (1, 8 << 20);
+        gm.load_prompt_cache(&file).unwrap();
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 7, 8], 0, 7).unwrap();
+        assert!(file.exists(), "without the policy the file is written where the state changes");
+        assert!(!gm.save_prompt_cache_deferred().unwrap(), "and the server's write is not the server's");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     #[test]
     fn prompt_cache_failed_validation_does_not_bind_or_overwrite_existing_file() {
         let path_a = write_tiny_mtp_gguf("pc_nobind_a", 2);
