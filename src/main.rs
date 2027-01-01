@@ -171,6 +171,10 @@ struct Engine {
     /// directory path must end with `/`.
     #[arg(long, value_name = "PATH")]
     prompt_cache: Option<PathBuf>,
+    /// `--nano-keep-cache-on-unload`: the prompt cache the server kept while no model was loaded, handed to the
+    /// load that may take it back (`runner`); not a flag. A load that fails leaves it for the next one.
+    #[arg(skip)]
+    retained: Option<rusting_strata::gpu_model::Retained>,
     /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     temp: Option<f32>,
@@ -669,6 +673,11 @@ struct Hosting {
     /// the end. Ctrl+C then stops the server cleanly, like SIGTERM: the request in progress ends first.
     #[arg(long, value_name = "SECONDS")]
     nano_auto_save_cache: Option<u64>,
+    /// Keep the prompt cache in RAM when the model is unloaded (`POST /api/unload`, `--auto-unload`): the saved
+    /// state of every slot, with its context checkpoints, beside the parked conversations. The next load of the
+    /// same model and settings takes them back instead of reading `--prompt-cache`; any other load drops them.
+    #[arg(long)]
+    nano_keep_cache_on_unload: bool,
     /// The model name in `/v1/models` and in the replies, whatever file is loaded [default: the file name]. Clients
     /// configured for this name keep working when another model is loaded.
     #[arg(long)]
@@ -1552,11 +1561,26 @@ impl Engine {
             g.cache_ram = 2048 << 20;
         }
         g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
-        if let Some(p) = &self.prompt_cache {
-            let path = prompt_cache_path(p, model);
-            if let Err(e) = g.load_prompt_cache(&path) {
+        let path = self.prompt_cache.as_ref().map(|p| prompt_cache_path(p, model));
+        match self.retained.take() {
+            // `--nano-keep-cache-on-unload`: the set a load of this identity handed over goes back in; the file is
+            // not read, the set left a model of this process later than anything on disk was written.
+            Some(mut r) => match r.first_difference(&g.retained_identity()) {
+                None => {
+                    if let Err(e) = g.load_retained(path.as_deref(), &mut r) {
+                        say!("warning: could not take back the retained prompt cache: {e:#}");
+                    }
+                }
+                Some(field) => {
+                    say!("warm start: the prompt cache kept across the unload is dropped: {field} differs");
+                    if let Some(path) = &path && let Err(e) = g.load_prompt_cache(path) {
+                        say!("warning: could not load prompt cache {}: {e:#}", path.display());
+                    }
+                }
+            },
+            None => if let Some(path) = &path && let Err(e) = g.load_prompt_cache(path) {
                 say!("warning: could not load prompt cache {}: {e:#}", path.display());
-            }
+            },
         }
         Ok(Runner::Gpu(Box::new(g)))
     }
@@ -4446,6 +4470,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 let when = if secs == 0 { "written only before".to_string() } else { format!("written {secs} s after the last chat request, and before") };
                 say!("prompt cache: deferred (--nano-auto-save-cache {secs}): {when} the server stops or another model loads");
             }
+            if host.nano_keep_cache_on_unload {
+                say!("prompt cache: kept in RAM across an unload (--nano-keep-cache-on-unload): the next load of the same model and checkpoint settings takes it back");
+            }
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
@@ -4812,6 +4839,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 auto_save: host.nano_auto_save_cache.map(Duration::from_secs), writing,
+                keep_cache: host.nano_keep_cache_on_unload, retained: Default::default(),
                 slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
@@ -6737,6 +6765,12 @@ struct Serving {
     /// `--nano-auto-save-cache`: the prompt cache is written after this long without a chat request (0: only before
     /// the model goes), never while a request runs.
     auto_save: Option<Duration>,
+    /// `--nano-keep-cache-on-unload`: a model that is unloaded hands its parked states and checkpoints over to
+    /// `retained` instead of dropping them, and the next load of the same identity takes them back.
+    keep_cache: bool,
+    /// The prompt cache kept while no model is loaded (`GpuModel::take_retained`), with the identity it was taken
+    /// in; the next `serve_model` hands it to the load (`Engine::retained`).
+    retained: std::sync::Mutex<Option<rusting_strata::gpu_model::Retained>>,
     /// Set while the model thread writes the prompt cache before a model goes: the stop watcher waits for it.
     writing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The model to reload, or to go back to if another load fails, and its effective context limit.
@@ -7692,7 +7726,13 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     } else {
         aux_g = open_mtp_gguf(engine.aux_model_path())?;
         m = engine.load_text_model(&g, aux_g.as_ref())?;
-        engine.text_runner(&m, model)?
+        // `--nano-keep-cache-on-unload`: the set the server kept goes to the load that may take it back; one that
+        // fails leaves it for the next, and a runner that took none (CPU) does not keep it.
+        engine.retained = s.retained.lock().unwrap().take();
+        let run = engine.text_runner(&m, model);
+        if run.is_err() { *s.retained.lock().unwrap() = engine.retained.take(); }
+        engine.retained = None;
+        run?
     };
     // Serving decodes one reply after a (usually cached) prompt: follow the reply's routing, not the prompt's.
     #[cfg(feature = "cvec")]
@@ -7789,12 +7829,30 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
+    // `--nano-keep-cache-on-unload`: the model is unloaded (`POST /api/unload`, `--auto-unload`), so every slot's
+    // saved state goes to host memory with the checkpoints within it, before the write below holds them all.
+    let keep = s.keep_cache && retains_prompt_cache(&next);
+    if keep && let Runner::Gpu(g) = &mut l.r && let Err(e) = g.park_all_slots() {
+        say!("warning: could not keep the prompt cache across the unload: {e:#}");
+    }
     // `--nano-auto-save-cache`: the write owed before this model goes, whatever ends its serving. `finish` has
     // parked the saved state without writing it (the policy), so the write holds it.
     let why = match next { Next::Stop => "before the server stops", Next::Load(..) | Next::Wake(..) => "before another model loads", _ => "before the model is unloaded" };
     s.save_prompt_cache_before(&mut l.r, why);
+    // After the write: the set leaves the model, which is dropped with `l` on return. At most one set: this
+    // unload's replaces whatever is there.
+    if keep && let Runner::Gpu(g) = &mut l.r {
+        let r = g.take_retained();
+        say!("prompt cache: kept in RAM for the next load: {} state(s) ({} tokens, {:.1} MB), {} context checkpoints",
+            r.states(), r.tokens(), r.bytes() as f64 / 1048576.0, r.checkpoints());
+        *s.retained.lock().unwrap() = Some(r);
+    }
     Ok((next, ctx))
 }
+
+/// `--nano-keep-cache-on-unload`: the two ways a model is unloaded, between requests (`POST /api/unload` and
+/// `--auto-unload`), keep the prompt cache in RAM; a stop ends the process, and another model's load brings its own.
+fn retains_prompt_cache(next: &Next) -> bool { matches!(next, Next::Idle | Next::Unload(_)) }
 
 /// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn checkpoint_profiles(g: &GpuModel) {
@@ -11023,6 +11081,27 @@ mod prompt_cache_path_tests {
         assert!(due(Some(s), now, true), "due at the time");
         assert!(due(Some(s), Duration::from_secs(11), true));
         assert!(!due(Some(s), Duration::from_secs(11), false), "nothing changed since the last write");
+    }
+
+    /// `--nano-keep-cache-on-unload`: off unless given (upstream drops everything with the model); and the ends of a
+    /// model's serving that keep the prompt cache in RAM: the two unloads, not a stop or a load of another model.
+    #[test]
+    fn nano_keep_cache_on_unload_is_off_unless_given_and_keeps_on_an_unload_only() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(["rustingstrata", "serve"].into_iter().chain(args.iter().copied())).unwrap() {
+            Cli { cmd: Some(Cmd::Serve { host, .. }), .. } => host.nano_keep_cache_on_unload, _ => panic!("expected serve"),
+        };
+        assert!(!parse(&[]), "off: upstream");
+        assert!(parse(&["--nano-keep-cache-on-unload"]));
+        let keeps = super::retains_prompt_cache;
+        use super::{ModelTarget, Next};
+        assert!(keeps(&Next::Idle), "--auto-unload");
+        assert!(!keeps(&Next::Stop));
+        // A stream each for the variants that carry one, and a target for the loads.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let stream = || std::net::TcpStream::connect(listener.local_addr().unwrap()).unwrap();
+        assert!(keeps(&Next::Unload(stream())), "POST /api/unload");
+        assert!(!keeps(&Next::Load(ModelTarget::file(std::path::PathBuf::from("m.gguf")), stream())), "another model loads");
+        assert!(!keeps(&Next::Wake(ModelTarget::file(std::path::PathBuf::from("m.gguf")))));
     }
 
     #[test]

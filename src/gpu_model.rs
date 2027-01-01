@@ -950,6 +950,7 @@ impl Retained {
 
     /// The states in the set, the context checkpoints beside them, and the host memory of both.
     pub fn states(&self) -> usize { self.parked.len() }
+    pub fn tokens(&self) -> usize { self.parked.iter().map(|p| p.ids.len()).sum() }
     pub fn checkpoints(&self) -> usize { self.parked.iter().map(|p| p.checkpoints.len()).sum() }
     pub fn bytes(&self) -> usize { self.parked.iter().map(|p| p.bytes() + p.checkpoint_bytes()).sum() }
 }
@@ -5111,7 +5112,7 @@ impl<'a> GpuModel<'a> {
     /// What a retained prompt cache (`Retained`) must share with a load to be taken back: the prompt cache's
     /// identity and what a context checkpoint is (`--ctx-checkpoints`, `--checkpoint-min-step`). Not `--cache-ram`
     /// (the set goes back in under the new budget), `--threads`, `--chunk` or the sampling.
-    fn retained_identity(&self) -> Vec<(&'static str, Vec<u8>)> {
+    pub fn retained_identity(&self) -> Vec<(&'static str, Vec<u8>)> {
         let mut f = self.identity_fields();
         f.push(("ctx-checkpoints", (self.ck_max as u32).to_le_bytes().to_vec()));
         f.push(("checkpoint-min-step", (self.ck_step as u32).to_le_bytes().to_vec()));
