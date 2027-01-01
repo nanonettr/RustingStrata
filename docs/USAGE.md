@@ -471,6 +471,7 @@ with the Qwen-family models only.
 | `--allowed-hosts LIST` | `STRATA_ALLOWED_HOSTS` | Allows a LAN name such as `ai-server.lan` when bound to `0.0.0.0`. |
 | `--mcp FILE` | `STRATA_MCP` | See [Tools (MCP)](#tools-mcp). |
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
+| `--nano-auto-save-cache SECONDS` | off | Writes the prompt cache after this idle time and before the server stops, not after every request. See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -706,6 +707,13 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   Snapshot version 3 checks the GGUF headers and sizes, adapter weights and KV layout. Use a new path
   for older snapshots, or if you replace weights without changing the model headers or sizes.
   With `--cache-ram 0` it parks up to 2048 MB per model.
+- `--nano-auto-save-cache SECONDS` defers the writes of `--prompt-cache`; nothing is written while a chat request
+  runs. The file is written once no chat request came for SECONDS and something changed, and once before the server
+  stops or another model loads (an unload included). `0` keeps only those last writes. Without the flag the file is
+  written after every request that saved a state and after every park. Under the flag Ctrl+C (and Ctrl+Break) stop
+  the server cleanly, like SIGTERM: the request in progress ends, the cache is written, then the server exits; on
+  Windows a closing console window leaves the write little time, so stop it with Ctrl+C. A crash or a kill loses
+  what changed since the last write.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Context checkpoints
