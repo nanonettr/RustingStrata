@@ -931,11 +931,23 @@ impl Checkpoint {
 }
 
 /// A prompt cache kept in host RAM while no model is loaded (`--nano-keep-cache-on-unload`): the parked states
-/// with the checkpoints beside them, under the identity they were taken in (`GpuModel::retained_identity`). It is the
-/// server's, not a model's: the next load takes it back when its identity is the same (`GpuModel::load_retained`),
-/// and drops it otherwise. Cloning copies the states; the server hands it over with `Option::take`.
+/// with the checkpoints beside them, under the identity they were taken in (`GpuModel::retained_identity`), with
+/// the file of the model they came from and whether they changed since it was written. It is the server's, not a
+/// model's: the next load takes it back when its identity is the same (`GpuModel::load_retained`), and drops it
+/// otherwise, after one write to that file (`save_before_drop`); the server writes it when its policy says so
+/// (`save`). Cloning copies the states; the server hands it over with `Option::take`.
 #[derive(Clone)]
-pub struct Retained { fields: Vec<(&'static str, Vec<u8>)>, parked: Vec<Parked> }
+pub struct Retained {
+    fields: Vec<(&'static str, Vec<u8>)>,
+    /// The prompt-cache fingerprint of the identity (`GpuModel::prompt_cache_fingerprint`): what its file carries.
+    fingerprint: u64,
+    parked: Vec<Parked>,
+    /// `--prompt-cache` of the model the set came from: where `save` writes it.
+    path: Option<std::path::PathBuf>,
+    /// Whether the set changed since its file was written: the model's `prompt_cache_dirty` when the set left it,
+    /// and that of the model that takes it back.
+    dirty: bool,
+}
 
 impl Retained {
     /// The first field in which `fields` (a load's `retained_identity`) differs from the one the set was taken in;
@@ -948,11 +960,56 @@ impl Retained {
         self.fields.get(n).or_else(|| fields.get(n)).map(|(name, _)| *name)
     }
 
+    /// The file the set is written to (`--prompt-cache` of the model it came from), if any.
+    pub fn path(&self) -> Option<&std::path::Path> { self.path.as_deref() }
+
+    /// Whether the set changed since its file was written.
+    pub fn dirty(&self) -> bool { self.dirty }
+
+    /// `--nano-auto-save-cache`: the write the server owes for the set it keeps (after a while without a chat
+    /// request, before the server stops): whether a file was written. Nothing when the set has no file, nothing
+    /// changed since the last write, or no state is in it. The newest 4 states go in, as `save_prompt_cache` writes
+    /// them, from the set alone: no model is needed.
+    pub fn save(&mut self) -> anyhow::Result<bool> {
+        let Some(path) = &self.path else { return Ok(false) };
+        if self.parked.is_empty() || !self.dirty { return Ok(false) }
+        let entries = self.parked.iter().take(4).collect::<Vec<_>>();
+        let result = GpuModel::write_states(self.fingerprint, path, &entries);
+        if result.is_ok() { self.dirty = false; }
+        result.map(|_| true)
+    }
+
+    /// A load of another identity drops the set (`first_difference`); this is the one write it gets first, to the
+    /// file of the model it came from: whether a file was written. Not when the load reads that same file and it
+    /// holds a third identity's states (one `--prompt-cache FILE` for several models): the load's own states would
+    /// be lost for nothing. The file holding the set's own states, or none, is written.
+    pub fn save_before_drop(&mut self, load_reads: Option<&std::path::Path>) -> anyhow::Result<bool> {
+        if let (Some(own), Some(load)) = (self.path.as_deref(), load_reads)
+            && own == load
+            && file_fingerprint(own).is_some_and(|fp| fp != self.fingerprint)
+        {
+            return Ok(false);
+        }
+        self.save()
+    }
+
     /// The states in the set, the context checkpoints beside them, and the host memory of both.
     pub fn states(&self) -> usize { self.parked.len() }
     pub fn tokens(&self) -> usize { self.parked.iter().map(|p| p.ids.len()).sum() }
     pub fn checkpoints(&self) -> usize { self.parked.iter().map(|p| p.checkpoints.len()).sum() }
     pub fn bytes(&self) -> usize { self.parked.iter().map(|p| p.bytes() + p.checkpoint_bytes()).sum() }
+}
+
+/// The fingerprint a prompt cache file of this format carries (`GpuModel::write_states`): `None` when there is no
+/// such file there.
+fn file_fingerprint(path: &std::path::Path) -> Option<u64> {
+    use std::io::Read;
+    let mut f = std::fs::File::open(path).ok()?;
+    let (mut magic, mut version, mut fingerprint) = ([0u8; 8], [0u8; 4], [0u8; 8]);
+    f.read_exact(&mut magic).ok()?;
+    f.read_exact(&mut version).ok()?;
+    f.read_exact(&mut fingerprint).ok()?;
+    (magic == *b"STRATAPC" && u32::from_le_bytes(version) == PROMPT_CACHE_VERSION).then(|| u64::from_le_bytes(fingerprint))
 }
 
 // Design note, keeping checkpoints over a restart (not implemented): they would be a section after the `Parked`
@@ -5000,10 +5057,14 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
-    /// `--nano-keep-cache-on-unload`: the parked states leave the model with the identity they were taken in, for
-    /// the server to keep (`Retained`) while no model is loaded. After `park_all_slots`.
-    pub fn take_retained(&mut self) -> Retained {
-        Retained { fields: self.retained_identity(), parked: std::mem::take(&mut self.parked) }
+    /// `--nano-keep-cache-on-unload`: the parked states leave the model with the identity they were taken in, the
+    /// file they are written to and whether they changed since, for the server to keep (`Retained`) while no model
+    /// is loaded. After `park_all_slots`. `None` when nothing is parked: nothing to keep, and the next load reads
+    /// the file as it would have anyway.
+    pub fn take_retained(&mut self) -> Option<Retained> {
+        if self.parked.is_empty() { return None; }
+        Some(Retained { fields: self.retained_identity(), fingerprint: self.prompt_cache_fingerprint(), parked: std::mem::take(&mut self.parked),
+            path: self.prompt_cache_path.clone(), dirty: self.prompt_cache_dirty })
     }
 
     fn persist_parked(&mut self) {
@@ -5132,14 +5193,14 @@ impl<'a> GpuModel<'a> {
             crate::detail!("prompt cache: nothing changed since the last save, skipping rewrite");
             return Ok(());
         }
-        let result = self.write_states(path, &self.parked.iter().take(4).collect::<Vec<_>>());
+        let result = Self::write_states(self.prompt_cache_fingerprint(), path, &self.parked.iter().take(4).collect::<Vec<_>>());
         if result.is_ok() { self.prompt_cache_dirty = false; }
         result
 
     }
 
     /// `--nano-auto-save-cache`: the write the server owes (after a while without a chat request, before the model
-    /// goes): whether a file was written. Nothing when the policy is off, nothing changed since the last write, or
+    /// stops): whether a file was written. Nothing when the policy is off, nothing changed since the last write, or
     /// no state is parked.
     pub fn save_prompt_cache_deferred(&mut self) -> anyhow::Result<bool> {
         if !self.prompt_cache_deferred || !self.prompt_cache_dirty { return Ok(false); }
@@ -5148,8 +5209,9 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory
-    /// fsynced), in the format `read_states` reads. Version 3 records the `sys` flag per entry.
-    fn write_states(&self, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
+    /// fsynced), in the format `read_states` reads, under `fingerprint`: the model's `prompt_cache_fingerprint`, or
+    /// the one a `Retained` carries. Version 3 records the `sys` flag per entry.
+    fn write_states(fingerprint: u64, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
@@ -5162,7 +5224,7 @@ impl<'a> GpuModel<'a> {
         w.write_all(b"STRATAPC")?;
         w.write_all(&PROMPT_CACHE_VERSION.to_le_bytes())?;
 
-        w.write_all(&self.prompt_cache_fingerprint().to_le_bytes())?;
+        w.write_all(&fingerprint.to_le_bytes())?;
         w.write_all(&(entries.len() as u32).to_le_bytes())?;
         for pk in entries {
             w.write_all(&[u8::from(pk.cvec)])?;
@@ -5248,7 +5310,8 @@ impl<'a> GpuModel<'a> {
     /// `--nano-keep-cache-on-unload`: take a retained set back (`Retained`; the caller compared the identities with
     /// `first_difference`): its states go in as `load_prompt_cache` reads them, oldest first, so the current
     /// `cache_ram` applies; `path`, if any, is where the later writes go. The file is not read: the set left a model
-    /// of this process later than anything on disk was written. Nothing comes back when the set is empty.
+    /// of this process later than anything on disk was written, and whether it still owes a write comes with it.
+    /// Nothing comes back when the set is empty.
     pub fn load_retained(&mut self, path: Option<&std::path::Path>, r: &mut Retained) -> anyhow::Result<()> {
         if let Some(path) = path {
             self.check_prompt_cache_path(path)?;
@@ -5261,7 +5324,7 @@ impl<'a> GpuModel<'a> {
             checkpoints += pk.checkpoints.len();
             self.insert_parked(pk);
         }
-        self.prompt_cache_dirty = false;
+        self.prompt_cache_dirty = r.dirty;
         if self.parked.is_empty() { return Ok(()); }
         crate::say!("warm start: took back {} state(s) kept across the unload ({tokens} tokens, {:.1} MB{checkpoints})",
             self.parked.len(), bytes as f64 / 1048576.0,
@@ -5383,7 +5446,7 @@ impl<'a> GpuModel<'a> {
         // The stash the saved state continues (the history before a kept reply) goes too, so a restored slot can
         // also answer that history again (a regenerate).
         let stash = self.stash_parked(&pk)?;
-        self.write_states(path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
+        Self::write_states(self.prompt_cache_fingerprint(), path, &[Some(&pk), stash.as_ref()].into_iter().flatten().collect::<Vec<_>>())?;
         Ok((pk.ids.len(), std::fs::metadata(path)?.len()))
     }
 

@@ -3081,11 +3081,12 @@ mod tests {
             assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "each state with the checkpoints within it beside it");
             assert!(live(&gm).is_empty(), "the checkpoints moved out of the slots");
             assert_eq!(std::fs::read(&file).unwrap(), on_disk, "nothing new to write: the file holds both states already");
-            let r = gm.take_retained();
+            let r = gm.take_retained().unwrap();
             assert!(gm.parked.is_empty(), "the set is the server's now, not the model's");
             r
         };
         assert_eq!((retained.states(), retained.checkpoints()), (2, 3));
+        assert!(!retained.dirty(), "the unload park wrote the file, as every park does without the policy");
         let beside_bytes: Vec<usize> = retained.parked.iter().flat_map(|p| p.checkpoints.iter().map(super::super::Checkpoint::bytes)).collect();
         assert_eq!(retained.bytes(), retained.parked.iter().map(|p| p.bytes()).sum::<usize>() + beside_bytes.iter().sum::<usize>());
         // The same load: the set goes back in, the file is not read (it is deleted here to prove it).
@@ -3096,6 +3097,7 @@ mod tests {
         assert_eq!((retained.states(), retained.checkpoints()), (0, 0), "the set moved into the model");
         assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])]);
         assert!(!file.exists(), "the file is not read, and nothing is written for it");
+        assert!(!gm.prompt_cache_dirty, "a clean set goes back in clean: nothing is owed");
         assert_eq!(gm.prompt_cache_path.as_deref(), Some(file.as_path()), "later writes go where they would have");
         // A's next turn takes its state back where it was before the unload, with its checkpoints live again.
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14], 0, 7).unwrap();
@@ -3112,7 +3114,7 @@ mod tests {
         let under = |ctx: usize, ck_max: usize| {
             let mut o = retained_model(&m, 2, ctx);
             o.ck_max = ck_max;
-            super::super::Retained { fields: o.retained_identity(), parked: vec![] }
+            super::super::Retained { fields: o.retained_identity(), fingerprint: o.prompt_cache_fingerprint(), parked: vec![], path: None, dirty: false }
         };
         assert_eq!(under(32, 8).first_difference(&gm.retained_identity()), Some("context"));
         assert_eq!(under(64, 0).first_difference(&gm.retained_identity()), Some("ctx-checkpoints"), "`--ctx-checkpoints` is part of what a checkpoint is");
@@ -3139,7 +3141,7 @@ mod tests {
             assert!(gm.parked.is_empty());
             gm.park_all_slots().unwrap();
             assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])]);
-            let mut r = gm.take_retained();
+            let mut r = gm.take_retained().unwrap();
             let (a, b) = (r.parked[1].bytes(), r.parked[0].bytes());
             let (s2, s4) = (r.parked[0].checkpoints[0].bytes(), r.parked[1].checkpoints[1].bytes());
             let mut back = retained_model(&m, 2, 64);
@@ -3151,7 +3153,7 @@ mod tests {
         let (all, bytes, state_bytes, dirty, s2, s4) = set(&|_, _, _, _| 8 << 20);
         assert_eq!(all, [(4, vec![2]), (6, vec![2, 4])]);
         assert_eq!(bytes, state_bytes + 2 * s2 + s4, "the checkpoints count, as checkpoints");
-        assert!(!dirty, "a set that went back in whole is what the file would hold");
+        assert!(dirty, "no file was written (no --prompt-cache): what goes back in still owes its write");
         // Room for two checkpoints: A's oldest goes (A was parked before B).
         let (two, ..) = set(&|a, b, s2, s4| a + b + s2 + s4);
         assert_eq!(two, [(4, vec![2]), (6, vec![4])]);
@@ -3169,7 +3171,7 @@ mod tests {
         let mut gm = retained_model(&m, 2, 64);
         two_conversations(&mut gm);
         gm.park_all_slots().unwrap();
-        let mut r = gm.take_retained();
+        let mut r = gm.take_retained().unwrap();
         let total = r.bytes();
         let mut back = retained_model(&m, 2, 64);
         back.cache_ram = total;
@@ -3180,6 +3182,88 @@ mod tests {
         assert_eq!(beside(&back), [(4, vec![2]), (6, vec![4])], "A's oldest made room for the new one");
         assert_eq!(live(&back), [2]);
         assert!(back.all_checkpoint_bytes() <= before);
+    }
+
+    /// `--nano-auto-save-cache` with `--nano-keep-cache-on-unload`: an unload writes nothing. The set leaves the
+    /// model with its model's file, whether it changed since that file was written, and the fingerprint that file
+    /// carries, so the server writes it from the set alone (`Retained::save`), once, and the file serves a later
+    /// load of the same identity as the model's own write would. A model that takes a dirty set back owes the
+    /// write. A load of another identity drops the set after one write to its own file (`save_before_drop`), but
+    /// not when the load reads that same file and it holds a third identity's states. Nothing is kept from a model
+    /// with nothing parked.
+    #[test]
+    fn an_unloaded_deferred_prompt_cache_is_written_by_the_server_or_by_the_next_load() {
+        let path = write_tiny_mtp_gguf("pc_retained_deferred", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_retained_deferred_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let (file, other_file) = (dir.join("deferred.stratapc"), dir.join("other.stratapc"));
+        let write_states = super::super::GpuModel::write_states;
+        let file_fingerprint = super::super::file_fingerprint;
+        // Two conversations, then the unload park under the policy: nothing written, the set dirty with its file.
+        let unloaded = |file: &std::path::Path| {
+            let before = std::fs::read(file).ok();
+            let mut gm = retained_model(&m, 2, 64);
+            (gm.prompt_cache_path, gm.prompt_cache_deferred) = (Some(file.to_path_buf()), true);
+            two_conversations(&mut gm);
+            gm.park_all_slots().unwrap();
+            assert_eq!(std::fs::read(file).ok(), before, "an unload writes nothing under the policy");
+            let r = gm.take_retained().unwrap();
+            assert_eq!((r.states(), r.checkpoints()), (2, 3));
+            (r, gm.prompt_cache_fingerprint())
+        };
+        // The same load takes the set back: nothing is written for it, and the write it owes comes along.
+        let (mut r, fingerprint) = unloaded(&file);
+        assert_eq!((r.path(), r.dirty(), r.fingerprint), (Some(file.as_path()), true, fingerprint), "the set knows its file, the write it owes and its file's fingerprint");
+        let mut same = retained_model(&m, 2, 64);
+        same.prompt_cache_deferred = true;
+        same.load_retained(Some(&file), &mut r).unwrap();
+        assert!(!file.exists() && same.prompt_cache_dirty, "the load writes nothing; the write it owes comes along");
+        assert_eq!(beside(&same), [(4, vec![2]), (6, vec![2, 4])]);
+        assert!(same.save_prompt_cache_deferred().unwrap() && file.exists() && !same.prompt_cache_dirty, "the server's write of the model holds the set");
+        let on_disk = std::fs::read(&file).unwrap();
+        // The server writes the set itself, from the set alone: byte for byte the model's write, once.
+        std::fs::remove_file(&file).unwrap();
+        let (mut r, _) = unloaded(&file);
+        assert!(r.save().unwrap() && !r.dirty(), "the server's write");
+        assert_eq!(std::fs::read(&file).unwrap(), on_disk, "what the model would have written");
+        assert!(!r.save().unwrap(), "nothing changed: no second write");
+        let mut fresh = retained_model(&m, 2, 64);
+        fresh.load_prompt_cache(&file).unwrap();
+        assert_eq!(beside(&fresh), [(4, vec![]), (6, vec![])], "a load of the same identity reads it as the model's own write; the checkpoints reach no file yet");
+        let mut other = retained_model(&m, 2, 32);
+        assert!(other.load_prompt_cache(&file).is_err(), "another --ctx: the file is not its");
+        // A load of another identity drops the set: one write to its own file first, wherever the load reads from.
+        std::fs::remove_file(&file).unwrap();
+        let (mut r, _) = unloaded(&file);
+        assert!(r.save_before_drop(Some(&other_file)).unwrap(), "written before the drop");
+        assert_eq!(std::fs::read(&file).unwrap(), on_disk, "to its own file");
+        assert!(!other_file.exists(), "not to the load's");
+        assert!(!r.save_before_drop(Some(&other_file)).unwrap(), "once: nothing changed since");
+        // The load reads the set's own file, which holds the set's own states: written (they are newer).
+        let (mut r, _) = unloaded(&file);
+        assert!(r.save_before_drop(Some(&file)).unwrap(), "the same file, the set's own states in it");
+        // ...but a third identity's states in the file the load reads are left alone: the load's own would be
+        // lost for nothing (one `--prompt-cache FILE` for several models).
+        write_states(fingerprint ^ 1, &file, &[]).unwrap();
+        let (mut r, _) = unloaded(&file);
+        assert!(!r.save_before_drop(Some(&file)).unwrap(), "the load's file is not clobbered");
+        assert!(r.dirty() && file_fingerprint(&file) == Some(fingerprint ^ 1), "the set is kept, and still owes its write");
+        assert!(r.save_before_drop(Some(&other_file)).unwrap(), "a load reading another file: the set's file is written after all");
+        assert_eq!(file_fingerprint(&file), Some(fingerprint));
+        // No file, nothing parked: nothing to write, nothing to keep.
+        let mut gm = retained_model(&m, 2, 64);
+        two_conversations(&mut gm);
+        gm.park_all_slots().unwrap();
+        let mut r = gm.take_retained().unwrap();
+        assert_eq!((r.path(), r.dirty()), (None, true));
+        assert!(!r.save().unwrap() && !r.save_before_drop(Some(&other_file)).unwrap(), "no file: nothing to write");
+        // Nothing parked (no conversation ran): nothing to keep, and the next load reads the file as before.
+        let mut gm = retained_model(&m, 2, 64);
+        gm.park_all_slots().unwrap();
+        assert!(gm.take_retained().is_none(), "nothing parked: nothing to keep");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

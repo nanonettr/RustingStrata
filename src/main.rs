@@ -7840,9 +7840,9 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     let why = match next { Next::Stop => "before the server stops", Next::Load(..) | Next::Wake(..) => "before another model loads", _ => "before the model is unloaded" };
     s.save_prompt_cache_before(&mut l.r, why);
     // After the write: the set leaves the model, which is dropped with `l` on return. At most one set: this
-    // unload's replaces whatever is there.
-    if keep && let Runner::Gpu(g) = &mut l.r {
-        let r = g.take_retained();
+    // unload's replaces whatever is there. Nothing parked: nothing is kept, and the next load reads the file as
+    // it would have anyway.
+    if keep && let Runner::Gpu(g) = &mut l.r && let Some(r) = g.take_retained() {
         say!("prompt cache: kept in RAM for the next load: {} state(s) ({} tokens, {:.1} MB), {} context checkpoints",
             r.states(), r.tokens(), r.bytes() as f64 / 1048576.0, r.checkpoints());
         *s.retained.lock().unwrap() = Some(r);
