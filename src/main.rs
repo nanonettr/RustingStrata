@@ -664,6 +664,11 @@ struct Hosting {
     /// next chat request loads it again, with the same options, and is answered after the load.
     #[arg(long, value_name = "SECONDS")]
     auto_unload: Option<u64>,
+    /// Write the prompt cache (`--prompt-cache`) only after this many seconds without a chat request, and once
+    /// before the server stops or another model loads, instead of after every request that changed it. 0: only at
+    /// the end. Ctrl+C then stops the server cleanly, like SIGTERM: the request in progress ends first.
+    #[arg(long, value_name = "SECONDS")]
+    nano_auto_save_cache: Option<u64>,
     /// The model name in `/v1/models` and in the replies, whatever file is loaded [default: the file name]. Clients
     /// configured for this name keep working when another model is loaded.
     #[arg(long)]
@@ -4437,6 +4442,10 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             // What `ds_env` set, so a `--router` load can start from it again.
             let env0: Vec<(&str, Option<std::ffi::OsString>)> = ["STRATA_DS_BACKEND", "STRATA_DS_DEVICES", "STRATA_FIXED_EXPERTS"].into_iter().map(|k| (k, std::env::var_os(k))).collect();
             anyhow::ensure!(host.auto_unload != Some(0), "--auto-unload must be at least 1 second");
+            if let Some(secs) = host.nano_auto_save_cache {
+                let when = if secs == 0 { "written only before".to_string() } else { format!("written {secs} s after the last chat request, and before") };
+                say!("prompt cache: deferred (--nano-auto-save-cache {secs}): {when} the server stops or another model loads");
+            }
             engine.parallel = host.parallel;
             // Before the model is loaded: a slot count outside 1..=255 is an invalid request, not a downgrade.
             anyhow::ensure!((1..=255).contains(&engine.parallel), "--parallel {}: 1 to 255 slots", engine.parallel);
@@ -4462,6 +4471,9 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
             }
             let routed = std::sync::Arc::new(routed);
+            if host.nano_auto_save_cache.is_some() && engine.prompt_cache.is_none() && routed.iter().all(|r| r.engine.prompt_cache.is_none()) {
+                say!("note: --nano-auto-save-cache writes nothing without --prompt-cache");
+            }
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
@@ -4510,17 +4522,29 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let extra = std::sync::Arc::new(std::sync::Mutex::new(load.iter().filter(|m| m.section.is_none()).map(|m| m.path.clone()).collect::<Vec<_>>()));
             let offer = std::sync::Arc::new((dir.clone(), model.clone(), extra.clone(), routed.clone(), engine.gpu && !engine.cpu_fallback));
             let (per_key, held) = (host.max_per_key, serve::Open::default());
-            let stop = on_sigterm();
+            let stop = stop_flag(host.nano_auto_save_cache.is_some());
             // SIGTERM (systemctl stop or restart): new requests get 503, the requests accepted before it finish, then
             // the server exits. The model thread does that itself, after saving the expert profile (`Serving::stopped`);
             // this thread covers a server with no model or one loading. Two looks 0.2 s apart cover a connection counted
-            // just before the signal, and the model thread gets 3 s to save first.
+            // just before the signal, and the model thread gets 3 s to save first; the prompt cache write of
+            // `--nano-auto-save-cache` takes as long as its file is big, and is waited for (`Serving::writing`).
+            let writing = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
             let oc = open_conns.clone();
+            let saving = writing.clone();
             std::thread::spawn(move || loop {
                 std::thread::sleep(Duration::from_millis(200));
                 if !stop.load(Relaxed) { continue; }
                 let n = oc.load(Relaxed);
-                if n == 0 { std::thread::sleep(Duration::from_millis(200)); if oc.load(Relaxed) == 0 { std::thread::sleep(Duration::from_secs(3)); say!("stopped"); std::process::exit(0); } }
+                if n == 0 {
+                    std::thread::sleep(Duration::from_millis(200));
+                    if oc.load(Relaxed) == 0 {
+                        std::thread::sleep(Duration::from_secs(3));
+                        let since = Instant::now();
+                        while saving.load(Relaxed) && since.elapsed() < Duration::from_secs(600) { std::thread::sleep(Duration::from_millis(50)); }
+                        say!("stopped");
+                        std::process::exit(0);
+                    }
+                }
                 else { say!("stopping: {n} requests to finish"); std::thread::sleep(Duration::from_secs(5)); }
             });
             std::thread::spawn(move || for (i, conn) in listener.incoming().enumerate() {
@@ -4787,6 +4811,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             });
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
+                auto_save: host.nano_auto_save_cache.map(Duration::from_secs), writing,
                 slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
@@ -6709,6 +6734,11 @@ struct Serving {
     opts: std::sync::Mutex<serde_json::Value>,
     /// `--auto-unload` (or the page's load option): the model is freed after this long without a chat request.
     idle: std::sync::Mutex<Option<Duration>>,
+    /// `--nano-auto-save-cache`: the prompt cache is written after this long without a chat request (0: only before
+    /// the model goes), never while a request runs.
+    auto_save: Option<Duration>,
+    /// Set while the model thread writes the prompt cache before a model goes: the stop watcher waits for it.
+    writing: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// The model to reload, or to go back to if another load fails, and its effective context limit.
     asleep: std::sync::Mutex<Option<(ModelTarget, usize)>>,
     /// The chat request waiting for a model to load.
@@ -6741,17 +6771,42 @@ enum Next {
     Stop,
 }
 
-/// A flag that SIGTERM sets (instead of ending the process). Never set on Windows.
-fn on_sigterm() -> &'static std::sync::atomic::AtomicBool {
+/// A flag that SIGTERM sets (instead of ending the process). With `interrupt` (`--nano-auto-save-cache`) SIGINT
+/// and, on Windows, Ctrl+C and Ctrl+Break set it too, so the prompt cache is written before the server stops.
+/// Never set on Windows without `interrupt`.
+fn stop_flag(interrupt: bool) -> &'static std::sync::atomic::AtomicBool {
     static STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     #[cfg(unix)]
     {
         extern "C" fn h(_: i32) { STOP.store(true, Relaxed); }
         unsafe extern "C" { fn signal(sig: i32, handler: extern "C" fn(i32)) -> usize; }
-        // SAFETY: the handler only stores to an atomic, which is async-signal-safe. 15 is SIGTERM on Linux and macOS.
-        unsafe { signal(15, h); }
+        // SAFETY: the handler only stores to an atomic, which is async-signal-safe. 15 is SIGTERM and 2 SIGINT on
+        // Linux and macOS.
+        unsafe { signal(15, h); if interrupt { signal(2, h); } }
     }
+    #[cfg(windows)]
+    {
+        if interrupt {
+            #[link(name = "kernel32")]
+            unsafe extern "system" {
+                fn SetConsoleCtrlHandler(handler: Option<unsafe extern "system" fn(u32) -> i32>, add: i32) -> i32;
+            }
+            // Ctrl+C, Ctrl+Break, a closing console, logoff and shutdown. The first two leave the process running
+            // once the handler returns TRUE; the others end it shortly anyway, so a big prompt cache may not finish.
+            unsafe extern "system" fn h(_: u32) -> i32 { STOP.store(true, Relaxed); 1 }
+            // SAFETY: the handler only stores to an atomic.
+            unsafe { SetConsoleCtrlHandler(Some(h), 1); }
+        }
+    }
+    #[cfg(not(any(unix, windows)))]
+    let _ = interrupt;
     &STOP
+}
+
+/// `--nano-auto-save-cache S`: the idle write is due once no chat request ran for `S` and something changed since
+/// the last write; never without the flag, and with `S = 0` only the writes before a model goes remain.
+fn prompt_cache_write_due(policy: Option<Duration>, idle_for: Duration, dirty: bool) -> bool {
+    dirty && policy.is_some_and(|s| !s.is_zero() && idle_for >= s)
 }
 
 impl Serving {
@@ -6769,7 +6824,11 @@ impl Serving {
                 Ok(x) => x,
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if self.stopped() => { say!("stopped"); return Next::Stop }
                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) if l.is_some() && self.idle.lock().unwrap().is_some_and(|d| last.elapsed() >= d) => return Next::Idle,
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+                    // `--nano-auto-save-cache`: no chat request ran for a while and something changed: the write.
+                    if let Some(Loaded { r: Runner::Gpu(g), .. }) = l.as_deref_mut() { self.save_prompt_cache_when_idle(g, last.elapsed()); }
+                    continue
+                },
                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => return Next::Stop,
             };
             let chat = self.wants_model(&q);
@@ -6795,6 +6854,30 @@ impl Serving {
         st.unload(None);
         (st.model, st.file, st.unloaded, st.ctx) = (Some(self.name(&model)), stem(&model.path), true, ctx);
         *self.asleep.lock().unwrap() = Some((model, ctx));
+    }
+    /// `--nano-auto-save-cache`: the write on a tick of the request loops that found nothing to do, when it is due
+    /// (`prompt_cache_write_due`). `idle_for` is the time since the last chat request ended.
+    fn save_prompt_cache_when_idle(&self, g: &mut GpuModel, idle_for: Duration) {
+        if prompt_cache_write_due(self.auto_save, idle_for, g.prompt_cache_dirty) {
+            self.save_prompt_cache_now(g, &format!("after {} s without a chat request", idle_for.as_secs()));
+        }
+    }
+    /// `--nano-auto-save-cache`: the write before the model in `r` goes (`why`, for the log): the server stops,
+    /// another model loads, or the model is unloaded. Nothing is being served at that moment.
+    fn save_prompt_cache_before(&self, r: &mut Runner, why: &str) {
+        let Runner::Gpu(g) = r else { return };
+        self.writing.store(true, Relaxed);
+        self.save_prompt_cache_now(g, why);
+        self.writing.store(false, Relaxed);
+    }
+    /// One `--nano-auto-save-cache` write; a line when a file was written, a warning when it failed.
+    fn save_prompt_cache_now(&self, g: &mut GpuModel, what: &str) {
+        let t = Instant::now();
+        match g.save_prompt_cache_deferred() {
+            Ok(true) => say!("prompt cache: written {what} ({:.1} s)", t.elapsed().as_secs_f64()),
+            Ok(false) => {}
+            Err(e) => say!("warning: could not save prompt cache: {e:#}"),
+        }
     }
     /// A request for the model that `handle` does not refuse for its Host, key or content type. Only these count as
     /// use for `--auto-unload` and load the freed model again: the page, the stats and the model list do not.
@@ -7228,7 +7311,11 @@ impl Serving {
                 // returning the action to the model loop. This keeps the runner alive through active generations.
                 if (!open || wake.is_some() || next.lock().unwrap().is_some()) && live.load(Relaxed) == 0 { break; }
                 // A request that comes now stays in the queue and loads the model again.
-                if live.load(Relaxed) == 0 && self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
+                if live.load(Relaxed) == 0 {
+                    // `--nano-auto-save-cache`: no chat request ran for a while and something changed: the write.
+                    self.save_prompt_cache_when_idle(g, last.lock().unwrap().elapsed());
+                    if self.idle.lock().unwrap().is_some_and(|d| last.lock().unwrap().elapsed() >= d) { idle = true; break; }
+                }
                 s.take(&jobs, s.wait(), g, &self.stats);
                 for j in std::mem::take(&mut s.slot_jobs) {
                     match j {
@@ -7620,6 +7707,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     if let Runner::Gpu(g) = &mut r {
         g.set_decode_only(true);
+        // `--nano-auto-save-cache`: the model only marks its prompt cache dirty; the server writes it.
+        g.prompt_cache_deferred = s.auto_save.is_some();
     }
     #[cfg(feature = "cvec")]
     s.cvec_on.store(match &r {
@@ -7700,6 +7789,10 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
     }
     // A failed profile save must not stop the server between two models.
     if let Err(e) = l.r.finish() { say!("{e:#}"); }
+    // `--nano-auto-save-cache`: the write owed before this model goes, whatever ends its serving. `finish` has
+    // parked the saved state without writing it (the policy), so the write holds it.
+    let why = match next { Next::Stop => "before the server stops", Next::Load(..) | Next::Wake(..) => "before another model loads", _ => "before the model is unloaded" };
+    s.save_prompt_cache_before(&mut l.r, why);
     Ok((next, ctx))
 }
 
@@ -10906,6 +10999,30 @@ mod prompt_cache_path_tests {
         let cli = Cli::try_parse_from(["rustingstrata", "serve", "--prompt-cache", "/var/cache/strata/"]).unwrap();
         let Some(Cmd::Serve { engine, .. }) = cli.cmd else { panic!("expected serve") };
         assert_eq!(engine.prompt_cache.as_deref(), Some(Path::new("/var/cache/strata/")));
+    }
+
+    /// `--nano-auto-save-cache SECONDS`: whole seconds, off unless given (upstream writes where the state changes);
+    /// and when its idle write is due: after the seconds, only when something changed, never with 0 or without it.
+    #[test]
+    fn nano_auto_save_cache_takes_seconds_and_the_idle_write_is_due_only_after_them() {
+        use std::time::Duration;
+        let parse = |args: &[&str]| match Cli::try_parse_from(["rustingstrata", "serve"].into_iter().chain(args.iter().copied())).unwrap() {
+            Cli { cmd: Some(Cmd::Serve { host, .. }), .. } => host.nano_auto_save_cache, _ => panic!("expected serve"),
+        };
+        assert_eq!(parse(&[]), None);
+        assert_eq!(parse(&["--nano-auto-save-cache", "300"]), Some(300));
+        assert_eq!(parse(&["--nano-auto-save-cache", "0"]), Some(0));
+        for bad in [["--nano-auto-save-cache", "-1"], ["--nano-auto-save-cache", "soon"], ["--nano-auto-save-cache", "1.5"]] {
+            assert!(Cli::try_parse_from(["rustingstrata", "serve"].into_iter().chain(bad)).is_err(), "{bad:?}");
+        }
+        let due = super::prompt_cache_write_due;
+        let (s, now) = (Duration::from_secs(10), Duration::from_secs(10));
+        assert!(!due(None, now, true), "not given: never");
+        assert!(!due(Some(Duration::ZERO), now, true), "0: no idle write, only the ones before a model goes");
+        assert!(!due(Some(s), Duration::from_millis(9_999), true), "before the time");
+        assert!(due(Some(s), now, true), "due at the time");
+        assert!(due(Some(s), Duration::from_secs(11), true));
+        assert!(!due(Some(s), Duration::from_secs(11), false), "nothing changed since the last write");
     }
 
     #[test]
