@@ -57,6 +57,18 @@ impl std::str::FromStr for ChunkArg {
     }
 }
 
+/// `--nano-checkpoint-ram`: `auto`, what `--ctx-checkpoints` needs at the context's end, or a number of MB.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum CheckpointRam { Auto, Mb(usize) }
+
+impl std::str::FromStr for CheckpointRam {
+    type Err = String;
+    fn from_str(s: &str) -> Result<Self, Self::Err> {
+        if s.eq_ignore_ascii_case("auto") { return Ok(CheckpointRam::Auto); }
+        s.parse::<usize>().map(CheckpointRam::Mb).map_err(|_| format!("`{s}`: expected a number of MB or `auto`"))
+    }
+}
+
 fn auto_min_chunk(ctx: usize) -> usize {
     std::env::var("STRATA_CHUNK_MIN").ok().and_then(|v| v.parse::<usize>().ok()).filter(|&n| n >= 64).unwrap_or(256).min(ctx.max(64))
 }
@@ -275,6 +287,12 @@ struct Engine {
     /// Minimum spacing between context checkpoints, in tokens (`--ctx-checkpoints`).
     #[arg(long, default_value_t = rusting_strata::gpu_model::CK_STEP, value_parser = clap::builder::RangedU64ValueParser::<usize>::new().range(1..))]
     checkpoint_min_step: usize,
+    /// Host memory in MB for the context checkpoints of all slots, apart from `--cache-ram`, which is then for parked
+    /// conversations alone: a full prompt cache no longer makes the checkpoints disappear, nor the reverse. `auto` is
+    /// what `--ctx-checkpoints` needs at the context's end (about 8 × 64 MB for Qwen4-35B-A3B). Without it the two
+    /// share `--cache-ram`, parked conversations first.
+    #[arg(long, value_name = "auto|MB")]
+    nano_checkpoint_ram: Option<CheckpointRam>,
     /// GGUF LoRA adapter(s) to apply at runtime as "path:scale" (repeatable; CPU and GPU).
     #[arg(long, value_name = "PATH:SCALE", action = clap::ArgAction::Append)]
     lora: Vec<String>,
@@ -1313,6 +1331,8 @@ impl Engine {
         rusting_strata::memory::arm_ram_guards();
         let use_gpu = check_runner_admission(&m.cfg, self.gpu, self.cpu_fallback)?;
         self.validate_streaming_cli()?;
+        // The room the cap leaves for `--cache-ram` and `--nano-checkpoint-ram`, which is resolved once the model is loaded.
+        let mut ram_room: Option<u64> = None;
         if self.resident_layers.is_none() && let Some(cap) = self.ram_cap() {
             let used = m.ram_estimate() as u64;
             anyhow::ensure!(used <= cap, "model needs ~{} MB of host RAM (baked tensors, LoRA), over the {} MB cap; lower --ram-margin or raise --max-ram", used >> 20, cap >> 20);
@@ -1322,6 +1342,7 @@ impl Engine {
                 say!("RAM cap: clamping --cache-ram from {} MB to {} MB", self.cache_ram, room >> 20);
                 self.cache_ram = (room >> 20) as usize;
             }
+            ram_room = Some(room);
         }
         if self.llama_numerics { unsafe { std::env::set_var("STRATA_LLAMA_NUMERICS", "1") } }  // read by Gpu::new
         rusting_strata::host_attn::set_kv_host(self.kv_host.as_deref());
@@ -1533,11 +1554,28 @@ impl Engine {
             g.ngram = Some(rusting_strata::ngram::NgramDrafter::new(ngram_cfg, tok.as_ref())?);
         }
         // ponytail: no host copies of saved states with --rpc, the workers cannot take them back.
-        if !self.rpc.is_empty() { self.cache_ram = 0; }
+        if !self.rpc.is_empty() { self.cache_ram = 0; self.nano_checkpoint_ram = None; }
         #[cfg(feature = "cvec")]
         if let Some(host) = m.cvec_host() {
             say!("control vector: {} ({})", host.summary, if host.default_on { "on" } else { "off" });
             g.set_cvec(host)?;
+        }
+        // `--nano-checkpoint-ram`: `auto` is what `--ctx-checkpoints` needs at the context's end, known now that the
+        // model is loaded. The budget counts towards the RAM cap as `--cache-ram` does, the parked conversations
+        // giving way first.
+        let mut ck_ram = match self.nano_checkpoint_ram {
+            Some(CheckpointRam::Mb(n)) => n,
+            Some(CheckpointRam::Auto) => g.checkpoint_ram_auto(self.ctx_checkpoints),
+            None => 0,
+        };
+        if ck_ram > 0 && let Some(room) = ram_room {
+            let room = (room >> 20) as usize;
+            if self.cache_ram + ck_ram > room {
+                let (cache, ck) = (room.saturating_sub(ck_ram), ck_ram.min(room));
+                if cache < self.cache_ram { say!("RAM cap: clamping --cache-ram from {} MB to {} MB ({} MB of --nano-checkpoint-ram)", self.cache_ram, cache, ck); }
+                if ck < ck_ram { say!("RAM cap: clamping --nano-checkpoint-ram from {} MB to {} MB", ck_ram, ck); }
+                (self.cache_ram, ck_ram) = (cache, ck);
+            }
         }
         settings(self, g.pf_chunk(), mtp);
         self.log_streaming_model(&g, m.cfg.n_layer, stream_cfg);
@@ -1546,6 +1584,7 @@ impl Engine {
         if self.prompt_cache.is_some() && g.cache_ram == 0 {
             g.cache_ram = 2048 << 20;
         }
+        g.nano_checkpoint_ram = ck_ram << 20;
         g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
         if let Some(p) = &self.prompt_cache {
             let path = prompt_cache_path(p, model);
@@ -8848,6 +8887,26 @@ mod name_tests {
         let n = |f| super::stem(std::path::Path::new(f));
         assert_eq!(n("/m/Big-Q4_K_M-00001-of-00002.gguf"), "Big-Q4_K_M");
         assert_eq!(n("/m/small.Q4.gguf"), "small.Q4");
+    }
+}
+
+#[cfg(test)]
+mod checkpoint_ram_tests {
+    /// `--nano-checkpoint-ram` takes `auto` or a number of MB and is off without the flag; an `/api/load` body
+    /// leaves it, as it leaves `--ctx-checkpoints`.
+    #[test]
+    fn nano_checkpoint_ram_takes_auto_or_megabytes() {
+        let parse = |args: &[&str]| match <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve"].into_iter().chain(args.iter().copied())).unwrap().cmd {
+            Some(super::Cmd::Serve { engine, .. }) => engine,
+            _ => panic!("serve"),
+        };
+        assert_eq!(parse(&[]).nano_checkpoint_ram, None, "off: the checkpoints share --cache-ram, as upstream");
+        assert_eq!(parse(&["--nano-checkpoint-ram", "auto"]).nano_checkpoint_ram, Some(super::CheckpointRam::Auto));
+        assert_eq!(parse(&["--nano-checkpoint-ram", "512"]).nano_checkpoint_ram, Some(super::CheckpointRam::Mb(512)));
+        let err = <super::Cli as clap::Parser>::try_parse_from(["rustingstrata", "serve", "--nano-checkpoint-ram", "lots"]).err().expect("`lots` is no budget");
+        assert!(err.to_string().contains("a number of MB or `auto`"), "{err}");
+        let e = parse(&["--nano-checkpoint-ram", "auto"]);
+        assert_eq!(e.with(&serde_json::json!({"cache_ram": 1024})).unwrap().nano_checkpoint_ram, Some(super::CheckpointRam::Auto));
     }
 }
 
