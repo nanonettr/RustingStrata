@@ -231,6 +231,7 @@ See [memory guard details](dev/internals.md#memory-and-cache-behavior).
 | `--ram-margin MB`, `--max-ram MB` | 512, 0 | Host RAM left free, or an absolute cap. See [LORA.md](LORA.md). |
 | `--cache-ram MB` | 4096 | Host memory for parked conversations. See [Prompt caching](#prompt-caching). |
 | `--ctx-checkpoints N`, `--checkpoint-min-step N` | 8, 4096 | Saves the state every N tokens while a prompt is prefilled, at most `--ctx-checkpoints` per slot (GPU, models with recurrent layers), so a request that keeps only an earlier part of the prompt starts from there. See [Prompt caching](#prompt-caching). |
+| `--nano-checkpoint-ram auto\|MB` | off | Host memory for the context checkpoints of all slots, apart from `--cache-ram`; `auto` is what `--ctx-checkpoints` needs at the context's end. See [Context checkpoints](#context-checkpoints). |
 | `--arena` | off | Reads the model into RAM at load instead of mapping it, if it fits with 6 GB to spare. On a discrete Vulkan card the experts of a main-engine MoE that is not all in VRAM (Qwen4, Qwen3.6 and the like, not the [models outside it](#models-outside-the-main-engine)) then move to host memory the GPU copies from directly. That memory stays taken while the model is loaded; on RADV the GTT size limits it, half of the RAM by default (`ttm.pages_limit`), and experts without room stay where they were. NemoChonk on Vulkan and HIP: [the experts alone](MODELS.md#gpu-paths-fast-mode). On HIP, main-engine MoE models [hold expert pages in the mapped file](HIP.md#experts-outside-vram). |
 | `--tail-skip R` | 0 (off) | Skips low-ranked experts outside VRAM. Faster decode, other answers. |
 
@@ -721,6 +722,13 @@ part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints
   It lives in `--cache-ram` with the parked conversations, which take precedence: when a parked conversation needs
   room, the oldest checkpoint goes first. A slot keeps at most `--ctx-checkpoints`; `--cache-ram 0` keeps none.
   `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
+- `--nano-checkpoint-ram MB` gives the checkpoints a budget of their own, apart from `--cache-ram`: parked
+  conversations filling `--cache-ram` no longer make checkpoints disappear, nor does a full checkpoint budget drop a
+  parked conversation. All slots together hold at most the budget (for a new checkpoint the oldest goes, the current
+  slot's before the least recently used slot's), a slot at most `--ctx-checkpoints`. `auto` is `--ctx-checkpoints`
+  times the size of one checkpoint at the context's end (about 64 MB each for Qwen4-35B-A3B: 512 MB for 8), resolved
+  and printed at load; a budget below one checkpoint takes none. The budget counts towards the `--ram-margin`/
+  `--max-ram` cap like `--cache-ram`, the parked conversations giving way first.
 - The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
   taken back, and when a K/V window starts. Those past the position a request starts from go with it.
 - Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
