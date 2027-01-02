@@ -5021,8 +5021,6 @@ impl<'a> GpuModel<'a> {
     }
 
     /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
-
-    /// Snapshot the current saved GPU state into a host-memory `Parked` record if it fits in `cache_ram`.
     fn snapshot_saved(&self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let n = self.saved_ids.len();
         // A window's rows are not the positions of its ids; a worker's state has no host copy.
