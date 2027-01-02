@@ -378,6 +378,25 @@ fn merge_checkpoints(checkpoints: &mut Vec<Checkpoint>, from: impl IntoIterator<
     }
 }
 
+/// The states a prompt cache file holds: the newest 4 (`parked` is newest first).
+fn newest_states(parked: &[Parked]) -> Vec<&Parked> { parked.iter().take(4).collect() }
+
+/// `--nano-checkpoint-cache`: put the side file's states (`with`, their checkpoints beside them) among the prompt
+/// cache's (`loaded`, newest first): one the prompt cache holds too (the same tokens, owner and control vector) takes
+/// its place, as it is the same state with the checkpoints; any other goes last, as the older. Returns how many
+/// checkpoints came in.
+fn merge_checkpoint_states(loaded: &mut Vec<Parked>, with: Vec<Parked>) -> usize {
+    let mut checkpoints = 0;
+    for s in with {
+        checkpoints += s.checkpoints.len();
+        match loaded.iter_mut().position(|p| p.ids == s.ids && p.owner == s.owner && p.cvec == s.cvec) {
+            Some(i) => loaded[i] = s,
+            None => loaded.push(s),
+        }
+    }
+    checkpoints
+}
+
 /// One part's share of a parked state: its history ring position, saved slot buffers and KV rows.
 #[derive(Clone)]
 struct PartCopy { ple_prev: [i64; 2], slot: Vec<Vec<u8>>, kv: Vec<Vec<u8>> }
@@ -960,6 +979,9 @@ pub struct Retained {
     /// Whether the set changed since its file was written: the model's `prompt_cache_dirty` when the set left it,
     /// and that of the model that takes it back.
     dirty: bool,
+    /// Whether the model the set came from had the side file of its prompt cache bound (`--nano-checkpoint-cache`,
+    /// read at its load): `save` then writes the checkpoints beside the states there too, as the model would.
+    checkpoint_cache: bool,
 }
 
 impl Retained {
@@ -986,10 +1008,21 @@ impl Retained {
     pub fn save(&mut self) -> anyhow::Result<bool> {
         let Some(path) = &self.path else { return Ok(false) };
         if self.parked.is_empty() || !self.dirty { return Ok(false) }
-        let entries = self.parked.iter().take(4).collect::<Vec<_>>();
-        let result = GpuModel::write_states(self.fingerprint, path, &entries);
+        let entries = newest_states(&self.parked);
+        let result = GpuModel::write_states(self.fingerprint, path, &entries)
+            .and_then(|()| Self::write_side(self.checkpoint_cache, self.fingerprint, path, &entries));
         if result.is_ok() { self.dirty = false; }
         result.map(|_| true)
+    }
+
+    /// `--nano-checkpoint-cache`: the side file of the prompt cache at `path` gets the checkpoints beside `entries`,
+    /// after the prompt cache itself was written (a crash between the two leaves the older side file, which is still
+    /// consistent with the state it names).
+    fn write_side(on: bool, fingerprint: u64, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
+        match on.then(|| checkpoint_cache_path(path)) {
+            Some(side) => GpuModel::write_checkpoint_states(fingerprint, &side, entries),
+            None => Ok(()),
+        }
     }
 
     /// A load of another identity drops the set (`first_difference`); this is the one write it gets first, to the
@@ -1025,11 +1058,20 @@ fn file_fingerprint(path: &std::path::Path) -> Option<u64> {
     (magic == *b"STRATAPC" && u32::from_le_bytes(version) == PROMPT_CACHE_VERSION).then(|| u64::from_le_bytes(fingerprint))
 }
 
-// Design note, keeping checkpoints over a restart (not implemented): they would be a section after the `Parked`
-// records of the files `write_states` writes (`.stratapc`, slot files): per entry its tokens, per part the position,
-// the PLE tokens and the buffers, read back by `read_states` when they fit `slot_lens` as `parts_fit` checks a
-// parked state. Without their K/V rows they would only serve a prompt that re-prefills their prefix, as the saved
-// state does after `restore_slot`.
+/// `--nano-checkpoint-cache`: the file beside a prompt cache file that holds the context checkpoints of its states
+/// (`GpuModel::write_checkpoint_states`): the prompt cache's path with `.stratapc` replaced by `.stratackpt`, any
+/// other path with `.stratackpt` appended. A second file, so the prompt cache itself stays what upstream reads and
+/// writes; its temporary name on a write (`<side>.tmp`) cannot be the prompt cache's.
+pub fn checkpoint_cache_path(prompt_cache: &std::path::Path) -> std::path::PathBuf {
+    let mut side = prompt_cache.to_path_buf();
+    if side.extension().is_some_and(|e| e == "stratapc") {
+        side.set_extension("stratackpt");
+        return side;
+    }
+    let mut s = side.into_os_string();
+    s.push(".stratackpt");
+    s.into()
+}
 
 /// Maximum number of intermediate DeltaNet + conv state snapshots written during a multi-token verify pass.
 /// Any rollback with `keep <= SNAP_MAX` restores directly via `dtod`; `keep > SNAP_MAX` restores `snap[SNAP_MAX - 1]`
@@ -1203,6 +1245,15 @@ pub struct GpuModel<'a> {
     /// `prompt_cache_dirty`, and the server writes through `save_prompt_cache_deferred` once no chat request ran
     /// for a while and before the model goes. Off (upstream): written where the state changes.
     pub prompt_cache_deferred: bool,
+    /// `--nano-checkpoint-cache` (the server's flag): the context checkpoints beside the parked states are written to
+    /// a side file of the prompt cache (`checkpoint_cache_path`) whenever the prompt cache is written, and read with
+    /// it at a load. Off (upstream): checkpoints never reach disk.
+    pub checkpoint_cache: bool,
+    /// The side file `checkpoint_cache` bound to `prompt_cache_path` at a load that read it (or found none): where
+    /// `save_prompt_cache` writes the checkpoints. `None` while the flag is off, without `--prompt-cache`, for a model
+    /// with `--ctx-checkpoints 0`, or when the file there could not be read: it is then left untouched, as a prompt
+    /// cache file is.
+    pub prompt_checkpoint_path: Option<std::path::PathBuf>,
     adapter_identity: std::sync::OnceLock<Vec<u8>>,
     ctx: usize,
     pub pos: usize,
@@ -1660,6 +1711,10 @@ fn update_short_oob(in_set: &[bool], mut win: u64, tokens: &[u32]) -> (u64, bool
 
 // v1/v2 snapshots predate the system-state marker and stable model/adapter identity.
 const PROMPT_CACHE_VERSION: u32 = 3;
+/// `--nano-checkpoint-cache`: the version of the side file (`GpuModel::write_checkpoint_states`), magic `STRATACK`.
+/// Version 1: the prompt-cache fingerprint, the entry count, then per state its `Parked` record as the prompt cache
+/// writes it and the context checkpoints beside it.
+const CHECKPOINT_CACHE_VERSION: u32 = 1;
 
 fn kv_kind() -> (String, String) {
     (crate::cuda::kv_k_mode().to_string(), crate::cuda::kv_v_mode().to_string())
@@ -3004,7 +3059,7 @@ impl<'a> GpuModel<'a> {
                       kv_win: if grow { vec![0; ns] } else { vec![] }, kv_drop: if grow { vec![0; ns] } else { vec![] },
                       kv_window_on: std::env::var_os("STRATA_KV_WINDOW").is_some_and(|v| v != "0"), rows: vec![], row_keys: HashMap::new(), row_tokens: 0, cpu_frac: 0.5, cpu_unsampled: 0, kv_stage, pinned_host, hand: Vec::new(), stream: dense_stream, ledger, host_kv_bytes: kv_mapped_host, paged_kv_pinned_bytes, kvrt, ptables, kv_pl,
                       kv_replacements: Vec::new(), #[cfg(test)] kv_resize_fault: None,
-                       kv_kind: kv_kind(), prompt_cache_dirty: false, prompt_cache_deferred: false, adapter_identity: Default::default() })
+                       kv_kind: kv_kind(), prompt_cache_dirty: false, prompt_cache_deferred: false, checkpoint_cache: false, prompt_checkpoint_path: None, adapter_identity: Default::default() })
     }
 
     /// Dense streaming configuration, synchronization, memory, and timing telemetry when active.
@@ -5102,7 +5157,7 @@ impl<'a> GpuModel<'a> {
     pub fn take_retained(&mut self) -> Option<Retained> {
         if self.parked.is_empty() { return None; }
         Some(Retained { fields: self.retained_identity(), fingerprint: self.prompt_cache_fingerprint(), parked: std::mem::take(&mut self.parked),
-            path: self.prompt_cache_path.clone(), dirty: self.prompt_cache_dirty })
+            path: self.prompt_cache_path.clone(), dirty: self.prompt_cache_dirty, checkpoint_cache: self.prompt_checkpoint_path.is_some() })
     }
 
     fn persist_parked(&mut self) {
@@ -5231,7 +5286,9 @@ impl<'a> GpuModel<'a> {
             crate::detail!("prompt cache: nothing changed since the last save, skipping rewrite");
             return Ok(());
         }
-        let result = Self::write_states(self.prompt_cache_fingerprint(), path, &self.parked.iter().take(4).collect::<Vec<_>>());
+        let (fingerprint, entries) = (self.prompt_cache_fingerprint(), newest_states(&self.parked));
+        let result = Self::write_states(fingerprint, path, &entries)
+            .and_then(|()| match &self.prompt_checkpoint_path { Some(side) => Self::write_checkpoint_states(fingerprint, side, &entries), None => Ok(()) });
         if result.is_ok() { self.prompt_cache_dirty = false; }
         result
 
@@ -5248,49 +5305,72 @@ impl<'a> GpuModel<'a> {
 
     /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory
     /// fsynced), in the format `read_states` reads, under `fingerprint`: the model's `prompt_cache_fingerprint`, or
-    /// the one a `Retained` carries. Version 3 records the `sys` flag per entry.
+    /// the one a `Retained` carries. Version 3 records the `sys` flag per entry; the checkpoints beside a state are
+    /// not in it (`write_checkpoint_states`).
     fn write_states(fingerprint: u64, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
+        let mut w = Self::cache_writer(path)?;
+        w.write_all(b"STRATAPC")?;
+        w.write_all(&PROMPT_CACHE_VERSION.to_le_bytes())?;
+        w.write_all(&fingerprint.to_le_bytes())?;
+        w.write_all(&(entries.len() as u32).to_le_bytes())?;
+        for pk in entries { Self::write_parked(&mut w, pk)?; }
+        Self::cache_written(w, path)
+    }
+
+    /// `--nano-checkpoint-cache`: the side file of the prompt cache at `path` (`checkpoint_cache_path`), in the same
+    /// manner as `write_states`: magic `STRATACK`, the version, the fingerprint, the entry count, then each of
+    /// `entries` that has checkpoints beside it as its `Parked` record, followed by their number and, per checkpoint,
+    /// its position (its tokens are the state's first ones), its control-vector flag, a `sys` marker (never set), and
+    /// per part its PLE tokens and slot buffers. A state without checkpoints is in the prompt cache alone.
+    fn write_checkpoint_states(fingerprint: u64, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
+        use std::io::Write;
+        let mut w = Self::cache_writer(path)?;
+        w.write_all(b"STRATACK")?;
+        w.write_all(&CHECKPOINT_CACHE_VERSION.to_le_bytes())?;
+        w.write_all(&fingerprint.to_le_bytes())?;
+        w.write_all(&(entries.iter().filter(|pk| !pk.checkpoints.is_empty()).count() as u32).to_le_bytes())?;
+        for pk in entries.iter().filter(|pk| !pk.checkpoints.is_empty()) {
+            Self::write_parked(&mut w, pk)?;
+            w.write_all(&(pk.checkpoints.len() as u32).to_le_bytes())?;
+            for c in &pk.checkpoints {
+                w.write_all(&(c.n() as u32).to_le_bytes())?;
+                w.write_all(&[u8::from(c.cvec)])?;
+                w.write_all(&(c.sys as u32).to_le_bytes())?;
+                w.write_all(&(c.parts.len() as u32).to_le_bytes())?;
+                for part in &c.parts {
+                    w.write_all(&part.ple_prev[0].to_le_bytes())?;
+                    w.write_all(&part.ple_prev[1].to_le_bytes())?;
+                    w.write_all(&(part.data.len() as u32).to_le_bytes())?;
+                    for d in &part.data {
+                        w.write_all(&(d.len() as u64).to_le_bytes())?;
+                        w.write_all(d)?;
+                    }
+                }
+            }
+        }
+        Self::cache_written(w, path)
+    }
+
+    /// The buffered temporary file a cache write goes to (`<path>.tmp`), its folder made.
+    fn cache_writer(path: &std::path::Path) -> anyhow::Result<std::io::BufWriter<std::fs::File>> {
         if let Some(parent) = path.parent() && !parent.as_os_str().is_empty() {
             std::fs::create_dir_all(parent)?;
         }
         let mut tmp = path.as_os_str().to_os_string();
         tmp.push(".tmp");
-        let tmp = std::path::PathBuf::from(tmp);
-        let f = std::fs::File::create(&tmp)?;
-        let mut w = std::io::BufWriter::with_capacity(8 << 20, f);
-        w.write_all(b"STRATAPC")?;
-        w.write_all(&PROMPT_CACHE_VERSION.to_le_bytes())?;
+        let f = std::fs::File::create(std::path::PathBuf::from(tmp))?;
+        Ok(std::io::BufWriter::with_capacity(8 << 20, f))
+    }
 
-        w.write_all(&fingerprint.to_le_bytes())?;
-        w.write_all(&(entries.len() as u32).to_le_bytes())?;
-        for pk in entries {
-            w.write_all(&[u8::from(pk.cvec)])?;
-            w.write_all(&pk.owner.to_le_bytes())?;
-            w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
-            for &id in &pk.ids {
-                w.write_all(&id.to_le_bytes())?;
-            }
-            w.write_all(&(pk.sys as u32).to_le_bytes())?; // system-prompt marker
-            w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
-            for part in &pk.parts {
-                w.write_all(&part.ple_prev[0].to_le_bytes())?;
-                w.write_all(&part.ple_prev[1].to_le_bytes())?;
-                w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
-                for s in &part.slot {
-                    w.write_all(&(s.len() as u64).to_le_bytes())?;
-                    w.write_all(s)?;
-                }
-                w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
-                for k in &part.kv {
-                    w.write_all(&(k.len() as u64).to_le_bytes())?;
-                    w.write_all(k)?;
-                }
-            }
-        }
+    /// A cache write at its end: flushed, fsynced, renamed over the old file; the parent directory fsynced.
+    fn cache_written(mut w: std::io::BufWriter<std::fs::File>, path: &std::path::Path) -> anyhow::Result<()> {
+        use std::io::Write;
         w.flush()?;
         w.into_inner()?.sync_all()?;
-        std::fs::rename(&tmp, path)?;
+        let mut tmp = path.as_os_str().to_os_string();
+        tmp.push(".tmp");
+        std::fs::rename(std::path::PathBuf::from(tmp), path)?;
         // Windows cannot open a directory with File::open. The file itself was synced above.
         #[cfg(unix)]
         {
@@ -5300,15 +5380,56 @@ impl<'a> GpuModel<'a> {
         Ok(())
     }
 
+    /// One state's record: `cvec`, `owner`, its tokens, the `sys` marker, then per part its PLE tokens, its slot
+    /// buffers and its K/V rows (`read_parked`).
+    fn write_parked(w: &mut impl std::io::Write, pk: &Parked) -> std::io::Result<()> {
+        w.write_all(&[u8::from(pk.cvec)])?;
+        w.write_all(&pk.owner.to_le_bytes())?;
+        w.write_all(&(pk.ids.len() as u32).to_le_bytes())?;
+        for &id in &pk.ids {
+            w.write_all(&id.to_le_bytes())?;
+        }
+        w.write_all(&(pk.sys as u32).to_le_bytes())?; // system-prompt marker
+        w.write_all(&(pk.parts.len() as u32).to_le_bytes())?;
+        for part in &pk.parts {
+            w.write_all(&part.ple_prev[0].to_le_bytes())?;
+            w.write_all(&part.ple_prev[1].to_le_bytes())?;
+            w.write_all(&(part.slot.len() as u32).to_le_bytes())?;
+            for s in &part.slot {
+                w.write_all(&(s.len() as u64).to_le_bytes())?;
+                w.write_all(s)?;
+            }
+            w.write_all(&(part.kv.len() as u32).to_le_bytes())?;
+            for k in &part.kv {
+                w.write_all(&(k.len() as u64).to_le_bytes())?;
+                w.write_all(k)?;
+            }
+        }
+        Ok(())
+    }
+
     /// Enable Warm Start persistence at `path` and load any existing compatible states into `self.parked`.
+    /// `--nano-checkpoint-cache`: the side file of `path` is read with it (`read_checkpoint_states`), alone when there
+    /// is no prompt cache file, and bound for the writes; one that cannot be read is left untouched, with a line, and
+    /// the prompt cache is loaded as without it.
     pub fn load_prompt_cache(&mut self, path: &std::path::Path) -> anyhow::Result<()> {
         self.check_prompt_cache_path(path)?;
-        if !path.exists() {
-            self.prompt_cache_path = Some(path.to_path_buf());
-            return Ok(());
-        }
-        let loaded = self.read_states(path)?;
+        // A model that takes no checkpoints has no use for the file: not read, and not bound, so not written over.
+        let side = (self.checkpoint_cache && self.ck_max > 0).then(|| checkpoint_cache_path(path));
+        let mut loaded = if path.exists() { self.read_states(path)? } else { vec![] };
         self.prompt_cache_path = Some(path.to_path_buf());
+        let mut checkpoints = 0;
+        self.prompt_checkpoint_path = match &side {
+            None => None,
+            Some(side) if !side.exists() => Some(side.clone()),
+            Some(side) => match self.read_checkpoint_states(side) {
+                Ok(with) => { checkpoints = merge_checkpoint_states(&mut loaded, with); Some(side.clone()) }
+                Err(e) => {
+                    crate::say!("warning: could not load the checkpoint cache {}: {e:#}; it is left untouched", side.display());
+                    None
+                }
+            },
+        };
         let mut total_toks = 0usize;
         let mut total_bytes = 0usize;
         for pk in loaded.into_iter().rev() {
@@ -5319,10 +5440,11 @@ impl<'a> GpuModel<'a> {
         self.prompt_cache_dirty = false;
         if !self.parked.is_empty() {
             crate::say!(
-                "warm start: loaded {} cached prefix state(s) ({total_toks} tokens, {:.1} MB) from {}",
+                "warm start: loaded {} cached prefix state(s) ({total_toks} tokens, {:.1} MB{checkpoints}) from {}",
                 self.parked.len(),
                 total_bytes as f64 / 1048576.0,
-                path.display()
+                path.display(),
+                checkpoints = if checkpoints > 0 { format!(", {checkpoints} context checkpoints") } else { String::new() }
             );
         }
         Ok(())
@@ -5355,6 +5477,8 @@ impl<'a> GpuModel<'a> {
             self.check_prompt_cache_path(path)?;
             self.prompt_cache_path = Some(path.to_path_buf());
         }
+        // The side file is not read either (the set is newer than anything on disk); it is where the writes go.
+        self.prompt_checkpoint_path = path.filter(|_| self.checkpoint_cache && self.ck_max > 0).map(checkpoint_cache_path);
         let (mut tokens, mut bytes, mut checkpoints) = (0, 0, 0);
         for pk in std::mem::take(&mut r.parked).into_iter().rev() {
             tokens += pk.ids.len();
@@ -5384,77 +5508,151 @@ impl<'a> GpuModel<'a> {
         r.read_exact(&mut magic)?;
         ensure!(&magic == b"STRATAPC", "not a prompt cache file");
         let mut u4 = [0u8; 4];
-        let mut u8b = [0u8; 8];
         r.read_exact(&mut u4)?;
         let ver = u32::from_le_bytes(u4);
         ensure!(ver == PROMPT_CACHE_VERSION,
             "prompt cache version {ver} is not compatible (expected {PROMPT_CACHE_VERSION}), use a new cache path");
-        r.read_exact(&mut u8b)?;
-        let fp = u64::from_le_bytes(u8b);
+        let fp = Self::read_fingerprint(&mut r)?;
         let expected_fp = self.prompt_cache_fingerprint();
         ensure!(fp == expected_fp, "prompt cache fingerprint mismatch (model, --lora, --ctx, --kv, --control-vector, device split or drafts on/off changed)");
         r.read_exact(&mut u4)?;
         let n_entries = u32::from_le_bytes(u4) as usize;
-        let n_parts_expected = self.parts().count();
-        let mut loaded = Vec::new();
-        for _ in 0..n_entries {
-            let cvec = {
-                let mut b = [0u8; 1];
-                r.read_exact(&mut b)?;
-                ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
-                b[0] != 0
-            };
-            r.read_exact(&mut u8b)?;
-            let owner = u64::from_le_bytes(u8b);
-            r.read_exact(&mut u4)?;
-            let n_ids = u32::from_le_bytes(u4) as usize;
-            if n_ids == 0 || n_ids > self.ctx {
-                bail!("cached sequence length {n_ids} is not in 1..={} (--ctx)", self.ctx);
-            }
-            let mut ids = Vec::with_capacity(n_ids);
-            for _ in 0..n_ids {
-                r.read_exact(&mut u4)?;
-                ids.push(u32::from_le_bytes(u4));
-            }
-            r.read_exact(&mut u4)?; // system-prompt marker
-            let sys = u32::from_le_bytes(u4) != 0;
-            r.read_exact(&mut u4)?;
-            let n_parts = u32::from_le_bytes(u4) as usize;
-            ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
-            let mut parts = Vec::with_capacity(n_parts);
-            for _ in 0..n_parts {
-                r.read_exact(&mut u8b)?;
-                let p0 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u8b)?;
-                let p1 = i64::from_le_bytes(u8b);
-                r.read_exact(&mut u4)?;
-                let n_slot = u32::from_le_bytes(u4) as usize;
-                let mut slot = Vec::with_capacity(n_slot);
-                for _ in 0..n_slot {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    slot.push(buf);
-                }
-                r.read_exact(&mut u4)?;
-                let n_kv = u32::from_le_bytes(u4) as usize;
-                let mut kv = Vec::with_capacity(n_kv);
-                for _ in 0..n_kv {
-                    r.read_exact(&mut u8b)?;
-                    let len = u64::from_le_bytes(u8b) as usize;
-                    ensure!(len <= file_len, "truncated or corrupt");
-                    let mut buf = vec![0u8; len];
-                    r.read_exact(&mut buf)?;
-                    kv.push(buf);
-                }
-                parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
-            }
-            loaded.push(Parked { ids, owner, parts, sys, cvec, checkpoints: vec![] });
+        (0..n_entries).map(|_| Self::read_parked(&mut r, file_len, self.ctx, self.parts().count())).collect()
+    }
 
+    /// `--nano-checkpoint-cache`: the states in the side file of a prompt cache (`write_checkpoint_states`) with the
+    /// checkpoints beside them, refused as a whole when its fingerprint is not this model's `prompt_cache_identity`
+    /// or a record does not hold together. Every checkpoint lies within its state and has its state's slot buffers.
+    fn read_checkpoint_states(&self, path: &std::path::Path) -> anyhow::Result<Vec<Parked>> {
+        use std::io::Read;
+        let f = std::fs::File::open(path)?;
+        let file_len = f.metadata()?.len() as usize;
+        let mut r = std::io::BufReader::with_capacity(8 << 20, f);
+        let mut magic = [0u8; 8];
+        r.read_exact(&mut magic)?;
+        ensure!(&magic == b"STRATACK", "not a checkpoint cache file");
+        let mut u4 = [0u8; 4];
+        r.read_exact(&mut u4)?;
+        let ver = u32::from_le_bytes(u4);
+        ensure!(ver == CHECKPOINT_CACHE_VERSION,
+            "checkpoint cache version {ver} is not compatible (expected {CHECKPOINT_CACHE_VERSION}), use a new cache path");
+        let fp = Self::read_fingerprint(&mut r)?;
+        ensure!(fp == self.prompt_cache_fingerprint(), "checkpoint cache fingerprint mismatch (the prompt cache's settings differ)");
+        r.read_exact(&mut u4)?;
+        let n_entries = u32::from_le_bytes(u4) as usize;
+        let n_parts_expected = self.parts().count();
+        (0..n_entries).map(|_| {
+            let mut pk = Self::read_parked(&mut r, file_len, self.ctx, n_parts_expected)?;
+            r.read_exact(&mut u4)?;
+            let n_ck = u32::from_le_bytes(u4) as usize;
+            ensure!(n_ck <= pk.ids.len(), "corrupt checkpoint cache: {n_ck} checkpoints in a state of {} tokens", pk.ids.len());
+            let mut u1 = [0u8; 1];
+            for i in 0..n_ck {
+                r.read_exact(&mut u4)?;
+                let pos = u32::from_le_bytes(u4) as usize;
+                ensure!(pos >= 1 && pos <= pk.ids.len(), "corrupt checkpoint cache: checkpoint {i} at {pos} in a state of {} tokens", pk.ids.len());
+                r.read_exact(&mut u1)?;
+                ensure!(u1[0] <= 1, "corrupt checkpoint cache cvec flag");
+                r.read_exact(&mut u4)?;
+                ensure!(u32::from_le_bytes(u4) == 0, "corrupt checkpoint cache: a system-prompt checkpoint beside a state");
+                r.read_exact(&mut u4)?;
+                let n_parts = u32::from_le_bytes(u4) as usize;
+                ensure!(n_parts == pk.parts.len(), "checkpoint cache part count {n_parts} != {}", pk.parts.len());
+                let mut parts = Vec::with_capacity(n_parts);
+                for (pi, st) in pk.parts.iter().enumerate() {
+                    let mut u8b = [0u8; 8];
+                    r.read_exact(&mut u8b)?;
+                    let p0 = i64::from_le_bytes(u8b);
+                    r.read_exact(&mut u8b)?;
+                    let p1 = i64::from_le_bytes(u8b);
+                    r.read_exact(&mut u4)?;
+                    let n_data = u32::from_le_bytes(u4) as usize;
+                    ensure!(n_data == st.slot.len(), "corrupt checkpoint cache: {n_data} buffers in part {pi}, the state's slot has {}", st.slot.len());
+                    let mut data = Vec::with_capacity(n_data);
+                    for s in &st.slot {
+                        r.read_exact(&mut u8b)?;
+                        let len = u64::from_le_bytes(u8b) as usize;
+                        ensure!(len == s.len(), "corrupt checkpoint cache: a buffer of {len} B in part {pi}, the state's slot has {}", s.len());
+                        let mut buf = vec![0u8; len];
+                        r.read_exact(&mut buf)?;
+                        data.push(buf);
+                    }
+                    parts.push(CheckpointPart { data, pos, ple_prev: [p0, p1] });
+                }
+                pk.checkpoints.push(Checkpoint { ids: pk.ids[..pos].to_vec(), owner: pk.owner, sys: false, cvec: u1[0] != 0, parts });
+            }
+            pk.checkpoints.sort_by_key(Checkpoint::n);
+            pk.checkpoints.dedup_by(|a, b| a.n() == b.n());
+            Ok(pk)
+        }).collect()
+    }
+
+    fn read_fingerprint(r: &mut impl std::io::Read) -> anyhow::Result<u64> {
+        let mut b = [0u8; 8];
+        r.read_exact(&mut b)?;
+        Ok(u64::from_le_bytes(b))
+    }
+
+    /// One state's record as `write_parked` writes it: `cvec`, `owner`, its tokens (1..=`ctx`), the `sys` marker,
+    /// then per part (`n_parts_expected`) its PLE tokens, its slot buffers and its K/V rows. `file_len` bounds a
+    /// buffer length read from the file.
+    fn read_parked(r: &mut impl std::io::Read, file_len: usize, ctx: usize, n_parts_expected: usize) -> anyhow::Result<Parked> {
+        let mut u4 = [0u8; 4];
+        let mut u8b = [0u8; 8];
+        let cvec = {
+            let mut b = [0u8; 1];
+            r.read_exact(&mut b)?;
+            ensure!(b[0] <= 1, "corrupt prompt cache cvec flag");
+            b[0] != 0
+        };
+        r.read_exact(&mut u8b)?;
+        let owner = u64::from_le_bytes(u8b);
+        r.read_exact(&mut u4)?;
+        let n_ids = u32::from_le_bytes(u4) as usize;
+        if n_ids == 0 || n_ids > ctx {
+            bail!("cached sequence length {n_ids} is not in 1..={ctx} (--ctx)");
         }
-        Ok(loaded)
+        let mut ids = Vec::with_capacity(n_ids);
+        for _ in 0..n_ids {
+            r.read_exact(&mut u4)?;
+            ids.push(u32::from_le_bytes(u4));
+        }
+        r.read_exact(&mut u4)?; // system-prompt marker
+        let sys = u32::from_le_bytes(u4) != 0;
+        r.read_exact(&mut u4)?;
+        let n_parts = u32::from_le_bytes(u4) as usize;
+        ensure!(n_parts == n_parts_expected, "prompt cache part count {n_parts} != {n_parts_expected}");
+        let mut parts = Vec::with_capacity(n_parts);
+        for _ in 0..n_parts {
+            r.read_exact(&mut u8b)?;
+            let p0 = i64::from_le_bytes(u8b);
+            r.read_exact(&mut u8b)?;
+            let p1 = i64::from_le_bytes(u8b);
+            r.read_exact(&mut u4)?;
+            let n_slot = u32::from_le_bytes(u4) as usize;
+            let mut slot = Vec::with_capacity(n_slot);
+            for _ in 0..n_slot {
+                r.read_exact(&mut u8b)?;
+                let len = u64::from_le_bytes(u8b) as usize;
+                ensure!(len <= file_len, "truncated or corrupt");
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                slot.push(buf);
+            }
+            r.read_exact(&mut u4)?;
+            let n_kv = u32::from_le_bytes(u4) as usize;
+            let mut kv = Vec::with_capacity(n_kv);
+            for _ in 0..n_kv {
+                r.read_exact(&mut u8b)?;
+                let len = u64::from_le_bytes(u8b) as usize;
+                ensure!(len <= file_len, "truncated or corrupt");
+                let mut buf = vec![0u8; len];
+                r.read_exact(&mut buf)?;
+                kv.push(buf);
+            }
+            parts.push(PartCopy { ple_prev: [p0, p1], slot, kv });
+        }
+        Ok(Parked { ids, owner, parts, sys, cvec, checkpoints: vec![] })
     }
 
     /// The stash that `pk` (a snapshot of the saved state) continues, the history before a kept reply, as a parked
