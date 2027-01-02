@@ -359,13 +359,15 @@ fn saved_lens(layers: &[Layer]) -> impl Iterator<Item = (usize, usize)> + '_ {
 /// rows of its positions in each attention layer.
 /// `sys`: the state right after a system prompt (`stash`). It is kept when a conversation that starts with it is parked,
 /// and copied, not taken, when a prompt starts from it, so several system prompts stay reusable across conversations.
-/// `checkpoints`: the context checkpoints that lie within this state, in position order. A park of a slot's saved
-/// state moves them beside the copy (`snapshot_saved_parking`): the slot's live list holds them only while no copy of
-/// their state is parked, so one set of buffers serves both. A longer state that shadows a shorter one inherits its
-/// checkpoints (`insert_parked`). They count as checkpoints towards `cache_ram`, not as part of the parked state
-/// (`bytes`); a slot that takes the state back whole (`unpark`) takes them back with it, one that resumes at a
-/// checkpoint beside it (`unpark_at`) gets copies of those within the position: their K/V rows are the first rows of
-/// the state's.
+/// `checkpoints`: the context checkpoints that lie within this state, in position order. Under
+/// `--nano-checkpoint-cache` a park of a slot's saved state moves them beside the copy (`snapshot_saved_parking`), so
+/// the writes find them there and the slot's live list holds them only while no copy of their state is parked; with
+/// `--nano-keep-cache-on-unload` alone only the unload park does (`park_all_slots`), otherwise a slot keeps them live
+/// (upstream). A longer state that shadows a shorter one inherits its checkpoints (`insert_parked`); a load pairs
+/// the side file's lists with the prompt cache's states (`read_checkpoint_lists`). They count as checkpoints towards
+/// `cache_ram`, not as part of the parked state (`bytes`); a slot that takes the state back whole (`unpark`) takes
+/// them back with it, one that resumes at a checkpoint beside it (`unpark_at`) gets copies of those within the
+/// position: their K/V rows are the first rows of the state's.
 #[derive(Clone)]
 struct Parked { ids: Vec<u32>, owner: u64, parts: Vec<PartCopy>, sys: bool, cvec: bool, checkpoints: Vec<Checkpoint> }
 
@@ -5017,12 +5019,15 @@ impl<'a> GpuModel<'a> {
         Ok(Some(Parked { ids: self.saved_ids.clone(), owner: self.saved_owner, parts, sys: false, cvec: self.saved_cvec, checkpoints: vec![] }))
     }
 
-    /// `snapshot_saved` for a copy that keeps the saved state for later (a park): the slot's context checkpoints
-    /// within the state move beside it. A slot that keeps its state (nothing parked) keeps them live: they are taken
-    /// only once the copy exists. `park_all_slots` uses the two steps apart.
+    /// `snapshot_saved` for a copy that keeps the saved state for later (a park). Under `--nano-checkpoint-cache`
+    /// the slot's context checkpoints within the state move beside the copy, so the writes find them in `parked`
+    /// and one set of buffers serves the slot and the copy; otherwise they stay live, as upstream (under
+    /// `--nano-keep-cache-on-unload` alone the unload park moves them, `park_all_slots`). A slot that keeps its state
+    /// (nothing parked) keeps them: they are taken only once the copy exists. `park_all_slots` uses the two steps
+    /// apart.
     fn snapshot_saved_parking(&mut self, cap: usize) -> anyhow::Result<Option<Parked>> {
         let Some(mut pk) = self.snapshot_saved(cap)? else { return Ok(None) };
-        pk.checkpoints = self.take_saved_checkpoints();
+        if self.checkpoint_cache { pk.checkpoints = self.take_saved_checkpoints(); }
         Ok(Some(pk))
     }
 
@@ -5102,7 +5107,7 @@ impl<'a> GpuModel<'a> {
 
     /// Copy the saved state to host memory, so a later request that continues it can take it back (`unpark`); the
     /// least recently parked states go when they exceed the parked share of `cache_ram`. The context checkpoints within
-    /// the state move beside the copy (`snapshot_saved_parking`).
+    /// the state move beside the copy under `--nano-checkpoint-cache` (`snapshot_saved_parking`).
     fn park(&mut self) -> anyhow::Result<()> {
         if let Some(pk) = self.snapshot_saved_parking(self.cache_ram)? {
             self.insert_parked(pk);
@@ -5113,9 +5118,10 @@ impl<'a> GpuModel<'a> {
 
     /// `--nano-keep-cache-on-unload`: before the model goes, park the saved state of every slot as `park` does (a
     /// host copy with its K/V rows; nothing when `cache_ram` cannot hold it) with the context checkpoints within it
-    /// beside it; `take_retained` then hands the set to the server. `finish` parked the current slot's state already,
-    /// with the checkpoints it held then; those the slot holds now go beside that copy. Nothing is written per slot,
-    /// only by the one `persist_parked` at the end. Each slot becomes current in turn.
+    /// beside it; `take_retained` then hands the set to the server. `finish` parked the current slot's state already:
+    /// the checkpoints the slot still holds (all of them unless `--nano-checkpoint-cache` moved them at that park)
+    /// go beside that copy. Nothing is written per slot, only by the one `persist_parked` at the end. Each slot
+    /// becomes current in turn.
     pub fn park_all_slots(&mut self) -> anyhow::Result<()> {
         for s in 0..self.slots() {
             self.use_slot(s);
@@ -9821,13 +9827,35 @@ mod tests {
     }
 
     /// The checkpoints go with the K/V rows they name: another conversation's prompt resets the slot (and parks the
-    /// first conversation's state, with the checkpoints within it beside the copy), and taking that parked state back
-    /// replaces the rows, so the checkpoints of the conversation in between go too; the first conversation's own come
-    /// back with its state.
+    /// first conversation's state), and taking that parked state back replaces the rows, so the checkpoints of the
+    /// conversation in between go too.
     #[test]
     fn checkpoints_go_with_the_kv_rows() {
         with_growing_slot("checkpoints_go_with_the_kv_rows", |gm| {
             gm.cache_ram = 4 << 30;
+            gm.set_ctx_checkpoints(8, 200);
+            let (a, c) = (prompt(1500, 0), prompt(1500, 9));
+            let k = a.len() - 1;
+            gm.prefill_cached(&a, 0, k).unwrap();
+            assert!(!checkpoints_at(gm).is_empty(), "A took no checkpoints");
+            let (_, reused) = gm.prefill_cached(&c, 0, k).unwrap();
+            assert_eq!(reused, 0);
+            assert!(gm.parked.iter().any(|p| p.ids == a[..k]), "A's state is not parked");
+            assert!(!checkpoints_at(gm).is_empty(), "C took no checkpoints");
+            let (_, reused) = gm.prefill_cached(&a, 0, k).unwrap();
+            assert_eq!(reused, k, "A's parked state was not taken back");
+            assert!(gm.checkpoints.is_empty(), "C's checkpoints survived the parked state's K/V rows: {:?}", checkpoints_at(gm));
+        });
+    }
+
+    /// `--nano-checkpoint-cache`: a park moves the checkpoints within the state beside the copy (here the one the
+    /// second conversation's prompt makes of the first's state), so the first conversation's come back with its
+    /// state when it is taken back, and only those of the conversation in between are gone with its K/V rows.
+    #[test]
+    fn checkpoints_beside_a_parked_state_come_back_with_it() {
+        with_growing_slot("checkpoints_beside_a_parked_state_come_back_with_it", |gm| {
+            gm.cache_ram = 4 << 30;
+            gm.checkpoint_cache = true;
             gm.set_ctx_checkpoints(8, 200);
             let (a, c) = (prompt(1500, 0), prompt(1500, 9));
             let k = a.len() - 1;

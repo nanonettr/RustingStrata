@@ -763,9 +763,9 @@ impl GpuModel<'_> {
             // The state the slot holds is parked for its own conversation (a kept reply too: the stash it sits on is
             // past this checkpoint and goes below), then the checkpoint's state is taken back. Parking may drop the
             // oldest checkpoints to fit `cache_ram`: the chosen one may have gone, so it is found again by its
-            // position, owner and tokens: live when the park kept nothing (over `cache_ram`), else beside the copy it
-            // just made, as every park moves the checkpoints within the state there. Without it the prompt goes on
-            // from the stash, or starts over.
+            // position, owner and tokens: live as long as the park left it there (upstream; nothing parked when over
+            // `cache_ram`), else beside the copy the park just made (`--nano-checkpoint-cache` moves them there).
+            // Without it the prompt goes on from the stash, or starts over.
             self.park_conversation()?;
             let found = |c: &super::Checkpoint| !c.sys && c.owner == own && c.cvec == cv && c.n() == ckn && tokens[..keep].starts_with(&c.ids);
             let live = self.checkpoints.iter().position(|c| found(c));
@@ -3068,8 +3068,9 @@ mod tests {
         gm.parked.iter().map(|p| (p.ids.len(), p.checkpoints.iter().map(super::super::Checkpoint::n).collect())).collect()
     }
 
-    /// `--nano-keep-cache-on-unload`: before the model goes, every slot's saved state is parked with the context
-    /// checkpoints within it beside it and the set leaves the model (`park_all_slots`, `take_retained`). A load of
+    /// `--nano-keep-cache-on-unload` alone (`--nano-checkpoint-cache` off): during serving a park leaves the context
+    /// checkpoints live in the slot (upstream), and before the model goes every slot's saved state is parked with the
+    /// checkpoints within it beside it, the only park that moves them (`park_all_slots`, `take_retained`). A load of
     /// the same identity takes it back (`load_retained`) without reading the file, under the current `cache_ram`:
     /// the conversations resume where they would have before the unload, their checkpoints live again once their
     /// state is taken back. A load of another identity is told the first field that differs. Nothing is written for
@@ -3086,25 +3087,25 @@ mod tests {
             let mut gm = retained_model(&m, 2, 64);
             gm.load_prompt_cache(&file).unwrap();
             two_conversations(&mut gm);
-            // Each prompt's end parked its state with the checkpoints within it beside it (as every park does) and
-            // wrote it, as before (`sync_saved_to_prompt_cache`); the slots hold none live.
-            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])]);
             gm.use_slot(0);
-            assert!(live(&gm).is_empty());
+            assert_eq!(live(&gm), [2, 4]);
             gm.use_slot(1);
-            assert!(live(&gm).is_empty(), "a park moves the checkpoints within the state beside its copy");
+            assert_eq!(live(&gm), [2]);
+            // Each prompt's end parked its state and wrote it, as before (`sync_saved_to_prompt_cache`); without
+            // `--nano-checkpoint-cache` a park leaves the checkpoints in the slot.
+            assert_eq!(beside(&gm), [(4, vec![]), (6, vec![])]);
             assert!(file.exists() && !gm.prompt_cache_dirty);
             let on_disk = std::fs::read(&file).unwrap();
             gm.park_all_slots().unwrap();
-            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "the unload park finds every state parked with its checkpoints already");
-            assert!(live(&gm).is_empty(), "nothing left in the slots");
-            assert_eq!(std::fs::read(&file).unwrap(), on_disk, "nothing new to write: nothing changed");
+            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "each state with the checkpoints within it beside it");
+            assert!(live(&gm).is_empty(), "the checkpoints moved out of the slots");
+            assert_eq!(std::fs::read(&file).unwrap(), on_disk, "nothing new to write: the file holds both states already");
             let r = gm.take_retained().unwrap();
             assert!(gm.parked.is_empty(), "the set is the server's now, not the model's");
             r
         };
         assert_eq!((retained.states(), retained.checkpoints()), (2, 3));
-        assert!(!retained.dirty(), "nothing changed since the write at each prompt's end");
+        assert!(!retained.dirty(), "the unload park wrote the file, as every park does without the policy");
         let beside_bytes: Vec<usize> = retained.parked.iter().flat_map(|p| p.checkpoints.iter().map(super::super::Checkpoint::bytes)).collect();
         assert_eq!(retained.bytes(), retained.parked.iter().map(|p| p.bytes()).sum::<usize>() + beside_bytes.iter().sum::<usize>());
         // The same load: the set goes back in, the file is not read (it is deleted here to prove it).
@@ -3117,19 +3118,17 @@ mod tests {
         assert!(!file.exists(), "the file is not read, and nothing is written for it");
         assert!(!gm.prompt_cache_dirty, "a clean set goes back in clean: nothing is owed");
         assert_eq!(gm.prompt_cache_path.as_deref(), Some(file.as_path()), "later writes go where they would have");
-        // A's next turn takes its state back where it was before the unload and goes on: its checkpoints come back
-        // with it and end beside its new state, as every prompt's end parks it.
+        // A's next turn takes its state back where it was before the unload, with its checkpoints live again.
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14], 0, 7).unwrap();
         assert_eq!(reused, 6, "A resumes from its state as before the unload");
-        assert_eq!(beside(&gm), [(7, vec![2, 4]), (4, vec![2])], "A's checkpoints went with its state; B's are still beside B's");
-        // B: its state and its checkpoint; then a turn that keeps only the first two tokens of B resumes from it,
-        // beside the parked state (the slot holds B's longer state).
+        assert_eq!(live(&gm), [2, 4], "A's checkpoints came back with its state");
+        // B: its state and its checkpoint; then a turn that keeps only the first two tokens of B resumes from it.
         let (_, reused) = gm.prefill_cached(&[7, 8, 9, 10, 21, 22], 0, 5).unwrap();
         assert_eq!(reused, 4);
-        assert_eq!(beside(&gm), [(5, vec![2]), (7, vec![2, 4])]);
+        assert_eq!(live(&gm), [2]);
         let (_, reused) = gm.prefill_cached(&[7, 8, 30, 31], 0, 3).unwrap();
         assert_eq!(reused, 2, "a branch inside B resumes from the checkpoint that crossed the unload");
-        assert_eq!(beside(&gm)[0], (3, vec![2]), "and its own state is parked with the checkpoint");
+        assert_eq!(live(&gm), [2]);
         // Another identity: `--ctx`, then `--ctx-checkpoints`, differ; the set is dropped by the caller.
         let under = |ctx: usize, ck_max: usize| {
             let mut o = retained_model(&m, 2, ctx);
@@ -3143,6 +3142,48 @@ mod tests {
         tampered.fields[0].1 = vec![0; 8];
         assert_eq!(tampered.first_difference(&gm.retained_identity()), Some("format version"));
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// `--nano-keep-cache-on-unload` alone: the unload park is the only park that moves checkpoints beside a state,
+    /// so after a reload the kept states carry theirs and the slots are empty. A rewrite that is then a
+    /// conversation's first request resumes from the checkpoint beside its kept state (`unpark_at`): the state's
+    /// K/V rows `[0..n)` and the checkpoint's buffers go to the slot, the state stays parked with its checkpoints,
+    /// and the slot's own new state is parked without any, as upstream.
+    #[test]
+    fn a_kept_set_serves_a_rewrite_from_the_checkpoint_beside_its_state() {
+        let path = write_tiny_mtp_gguf("pc_kept_rewrite", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut r = {
+            let mut gm = retained_model(&m, 2, 64);
+            two_conversations(&mut gm);
+            assert!(gm.parked.is_empty(), "no --prompt-cache: nothing is parked while serving");
+            gm.park_all_slots().unwrap();
+            gm.take_retained().unwrap()
+        };
+        let mut gm = retained_model(&m, 2, 64);
+        gm.load_retained(None, &mut r).unwrap();
+        assert_eq!((live(&gm), beside(&gm)), (vec![], vec![(4, vec![2]), (6, vec![2, 4])]), "the states come back with their checkpoints; the slots hold nothing");
+        // B rewritten after its second token, B's first request after the reload: from the checkpoint beside B's
+        // kept state, which stays parked.
+        let (_, reused) = gm.prefill_cached(&[7, 8, 30, 31], 0, 3).unwrap();
+        assert_eq!(reused, 2, "resumed from the checkpoint beside the kept state");
+        assert_eq!((gm.saved_ids.clone(), gm.saved_pos), (vec![7, 8, 30], 3));
+        assert_eq!(live(&gm), [2], "the checkpoint within the position is the slot's");
+        assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "B's state stays parked, with its checkpoints");
+        // B's next turn keeps that branch: the slot's own state continues it, the live checkpoint stays.
+        let (_, reused) = gm.prefill_cached(&[7, 8, 30, 31, 32], 0, 4).unwrap();
+        assert_eq!(reused, 3);
+        assert_eq!(live(&gm), [2]);
+        // A's turn, continuing its kept state whole: A's checkpoints come back live, as before the unload; a branch
+        // of A inside them is served by the live one, as upstream does (no park carries a checkpoint here).
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14], 0, 7).unwrap();
+        assert_eq!(reused, 6, "A resumes from its state as before the unload");
+        assert_eq!(live(&gm), [2, 4]);
+        assert!(gm.parked.iter().all(|p| p.ids[0] == 7), "A's kept state went to the slot; only B's states are parked");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 40, 41], 0, 4).unwrap();
+        assert_eq!(reused, 4, "a branch inside A resumes from the live checkpoint");
+        assert_eq!(live(&gm), [2, 4]);
     }
 
     /// The checkpoints beside the parked states count as checkpoints towards `cache_ram`: a set that goes back
@@ -3286,13 +3327,14 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
     }
 
-    /// A park of a slot's saved state moves the context checkpoints within it beside the copy (`snapshot_saved_parking`):
-    /// the slot's live list holds them only while no copy of their state is parked. A prompt that keeps only the first
-    /// part of the conversation then resumes from the checkpoint beside the parked state (`unpark_at`): the state's
-    /// K/V rows `[0..n)` and the checkpoint's buffers go to the slot, the state stays parked for a prompt that
-    /// continues it, and the checkpoints within `n` are the slot's live ones again. Without a copy parked (no
-    /// `--prompt-cache`), the live checkpoint serves through the copy `cache_begin` parks first. The next turn's
-    /// longer state inherits the checkpoints of the shorter ones it replaces.
+    /// Under `--nano-checkpoint-cache` a park of a slot's saved state moves the context checkpoints within it beside
+    /// the copy (`snapshot_saved_parking`): the slot's live list holds them only while no copy of their state is
+    /// parked. A prompt that keeps only the first part of the conversation then resumes from the checkpoint beside
+    /// the parked state (`unpark_at`): the state's K/V rows `[0..n)` and the checkpoint's buffers go to the slot, the
+    /// state stays parked for a prompt that continues it, and the checkpoints within `n` are the slot's live ones
+    /// again. Without a copy parked yet (no `--prompt-cache`), the live checkpoint serves through the copy
+    /// `cache_begin` parks first, which moves them there. The next turn's longer state inherits the checkpoints of
+    /// the shorter ones it replaces.
     #[test]
     fn a_park_moves_the_checkpoints_beside_the_copy_and_a_rewrite_resumes_from_there() {
         let path = write_tiny_mtp_gguf("pc_beside", 0);
@@ -3303,7 +3345,7 @@ mod tests {
         let file = dir.join("beside.stratapc");
         // With `--prompt-cache` (deferred, so no write gets in the way) each prompt's end parks its state.
         let mut gm = retained_model(&m, 1, 64);
-        gm.prompt_cache_deferred = true;
+        (gm.prompt_cache_deferred, gm.checkpoint_cache) = (true, true);
         gm.load_prompt_cache(&file).unwrap();
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
         assert_eq!(reused, 0);
@@ -3329,12 +3371,42 @@ mod tests {
         // Without `--prompt-cache`: nothing is parked at a prompt's end, the slot keeps its checkpoints live, and a
         // rewrite resumes from the live one, found again beside the copy of the slot's state `cache_begin` parks.
         let mut gm = retained_model(&m, 1, 64);
+        gm.checkpoint_cache = true;
         gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
         assert_eq!((live(&gm), beside(&gm)), (vec![2, 4], vec![]));
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 30, 31], 0, 4).unwrap();
         assert_eq!(reused, 4, "resumed from the live checkpoint, beside the copy just parked");
         assert_eq!(live(&gm), [2, 4]);
         assert_eq!(beside(&gm), [(6, vec![2, 4])]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Without `--nano-checkpoint-cache` a park leaves the slot's context checkpoints live, as upstream: with
+    /// `--prompt-cache` each prompt's end parks its state without any, and a rewrite resumes through
+    /// `restore_checkpoint` after `cache_begin` parks the slot's state, which carries none either. No state ever
+    /// holds a checkpoint, so the resume beside a parked state (`unpark_at`) is never taken.
+    #[test]
+    fn without_the_flag_a_park_leaves_the_checkpoints_in_the_slot() {
+        let path = write_tiny_mtp_gguf("pc_beside_off", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_beside_off_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("beside.stratapc");
+        let mut gm = retained_model(&m, 1, 64);
+        gm.prompt_cache_deferred = true;
+        gm.load_prompt_cache(&file).unwrap();
+        assert!(gm.prompt_checkpoint_path.is_none(), "no side file without the flag");
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
+        assert_eq!((live(&gm), beside(&gm)), (vec![2, 4], vec![(6, vec![])]), "the prompt's end parked its state; the checkpoints stay in the slot");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 30, 31], 0, 4).unwrap();
+        assert_eq!(reused, 4, "resumed from the live checkpoint");
+        assert_eq!(live(&gm), [2, 4]);
+        assert_eq!(beside(&gm), [(6, vec![])], "the copy `cache_begin` made of the six-token state holds no checkpoint");
+        let (_, reused) = gm.prefill_cached(&[1, 2, 30, 31, 32], 0, 4).unwrap();
+        assert_eq!(reused, 2, "resumed from the live checkpoint again");
+        assert_eq!(live(&gm), [2]);
+        assert_eq!(beside(&gm), [(4, vec![]), (4, vec![]), (6, vec![])], "no state ever carries a checkpoint");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
