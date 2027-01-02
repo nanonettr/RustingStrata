@@ -3366,13 +3366,19 @@ mod tests {
         assert_eq!(at(&gm), [(10, vec![4]), (20, vec![4, 6, 12])], "another conversation's state shadows nothing");
     }
 
-    /// `--nano-checkpoint-cache`: when the prompt cache is written, the states with checkpoints beside them are written
-    /// to the side file too, as the prompt cache records them, with their checkpoints. A load with the flag reads
-    /// both: a state in both files is the side file's, with its checkpoints; without the prompt cache file the side
-    /// file serves alone. Without the flag the side file is not looked at (upstream), nor with `--ctx-checkpoints 0`,
-    /// and then it is not bound either, so a write leaves it alone. A side file of another identity is refused with a
-    /// line and left untouched, the prompt cache still read. A set kept across an unload writes it (`Retained::save`).
-    /// A rewrite of a conversation that crossed the files resumes from its checkpoint, beside the loaded state.
+    /// `--nano-checkpoint-cache`: when the prompt cache is written, the checkpoints beside its newest states go to the
+    /// side file as lists — the conversation's owner and control-vector flag, and per checkpoint its tokens with per
+    /// part its PLE tokens and slot buffers; no state, no K/V rows — so the prompt cache file is byte for byte the one
+    /// written without the flag. A load with the flag reads both and puts each list beside the prompt cache's state of
+    /// that conversation: the first of the same owner and control vector whose tokens start with the list's longest
+    /// ones, which may be a newer, longer state (a crash between the two writes leaves the side file older). A list
+    /// without a state — the prompt cache rewritten without its conversation, or no prompt cache file at all — is
+    /// ignored with a line; the file is bound all the same, so the next write replaces it. Without the flag the side
+    /// file is not looked at (upstream), nor with `--ctx-checkpoints 0`, and then it is not bound either, so a write
+    /// leaves it alone. A side file of another identity, or one that does not hold together, is refused with a line
+    /// and left untouched, the prompt cache still read. A set kept across an unload writes both files
+    /// (`Retained::save`). A rewrite of a conversation that crossed the files resumes from its checkpoint, beside
+    /// the loaded state.
     #[test]
     fn a_checkpoint_side_file_round_trips_beside_the_prompt_cache() {
         let path = write_tiny_mtp_gguf("pc_side", 0);
@@ -3380,9 +3386,9 @@ mod tests {
         let m = Model::load(&gg).unwrap();
         let dir = std::env::temp_dir().join(format!("strata_pc_side_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
-        let (file, side, away) = (dir.join("side.stratapc"), dir.join("side.stratackpt"), dir.join("away.stratapc"));
-        let (write_checkpoint_states, newest_states) = (super::super::GpuModel::write_checkpoint_states, super::super::newest_states);
-        let (fingerprint, side_on_disk) = {
+        let (file, side, plain_file, away) = (dir.join("side.stratapc"), dir.join("side.stratackpt"), dir.join("plain.stratapc"), dir.join("away.stratapc"));
+        let write_checkpoint_lists = super::super::GpuModel::write_checkpoint_lists;
+        let (fingerprint, side_on_disk, prompt_cache_on_disk) = {
             let mut gm = retained_model(&m, 2, 64);
             (gm.prompt_cache_deferred, gm.checkpoint_cache) = (true, true);
             gm.load_prompt_cache(&file).unwrap();
@@ -3391,13 +3397,27 @@ mod tests {
             assert!(!file.exists() && !side.exists(), "the policy defers both files");
             assert!(gm.save_prompt_cache_deferred().unwrap() && !gm.prompt_cache_dirty);
             assert!(file.exists() && side.exists(), "one write, both files");
-            (gm.prompt_cache_fingerprint(), std::fs::read(&side).unwrap())
+            // The side file holds the checkpoint records alone: per list 13 bytes, per checkpoint its position, tokens
+            // and part count, per part its PLE tokens, buffer count and the buffers.
+            let lists_bytes = |pk: &super::super::Parked| 13 + pk.checkpoints.iter().map(|c| 8 + 4 * c.n() + c.parts.iter().map(|p| 20 + p.data.iter().map(|d| 8 + d.len()).sum::<usize>()).sum::<usize>()).sum::<usize>();
+            let expected = 24 + gm.parked.iter().map(lists_bytes).sum::<usize>();
+            assert_eq!(std::fs::read(&side).unwrap().len(), expected, "no state, no K/V rows in the side file");
+            let side = std::fs::read(&side).unwrap();
+            let file_on_disk = std::fs::read(&file).unwrap();
+            // The prompt cache file is what a model without the flag writes for the same conversations.
+            let mut plain = retained_model(&m, 2, 64);
+            plain.prompt_cache_deferred = true;
+            plain.load_prompt_cache(&plain_file).unwrap();
+            two_conversations(&mut plain);
+            assert!(plain.save_prompt_cache_deferred().unwrap());
+            assert_eq!(file_on_disk, std::fs::read(&plain_file).unwrap(), ".stratapc is unchanged by the flag");
+            (gm.prompt_cache_fingerprint(), side, file_on_disk)
         };
         // Upstream's read: the states, no checkpoints; the side file is not looked at, and not bound.
         let mut plain = retained_model(&m, 2, 64);
         plain.load_prompt_cache(&file).unwrap();
         assert_eq!((beside(&plain), plain.prompt_checkpoint_path.is_none()), (vec![(4, vec![]), (6, vec![])], true));
-        // With the flag: a state in both files is the side file's, with its checkpoints.
+        // With the flag: each list beside its conversation's state.
         let mut gm = retained_model(&m, 2, 64);
         gm.checkpoint_cache = true;
         gm.load_prompt_cache(&file).unwrap();
@@ -3414,8 +3434,8 @@ mod tests {
             let mut gm = retained_model(&m, 2, 64);
             gm.checkpoint_cache = true;
             gm.load_prompt_cache(&file).unwrap();
-            let entries = newest_states(&gm.parked);
-            write_checkpoint_states(fingerprint ^ 1, &side, &entries).unwrap();
+            let entries = super::super::newest_states(&gm.parked);
+            write_checkpoint_lists(fingerprint ^ 1, &side, &entries).unwrap();
         }
         let foreign = std::fs::read(&side).unwrap();
         let mut gm = retained_model(&m, 2, 64);
@@ -3430,18 +3450,67 @@ mod tests {
         assert!(gm.save_prompt_cache_deferred().unwrap(), "the prompt cache is written all the same");
         assert_eq!(std::fs::read(&side).unwrap(), foreign, "the side file is left untouched");
         std::fs::write(&side, &side_on_disk).unwrap();
-        // The side file alone.
-        std::fs::rename(&file, &away).unwrap();
+        std::fs::write(&file, &prompt_cache_on_disk).unwrap();
+        // A side file that does not hold together (truncated): the same, left untouched.
+        let truncated = &side_on_disk[..side_on_disk.len() - 1];
+        std::fs::write(&side, truncated).unwrap();
         let mut gm = retained_model(&m, 2, 64);
         gm.checkpoint_cache = true;
         gm.load_prompt_cache(&file).unwrap();
-        assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "without the prompt cache file, the side file's states serve");
+        assert_eq!((beside(&gm), gm.prompt_checkpoint_path.is_none()), (vec![(4, vec![]), (6, vec![])], true), "refused as a whole: no list attached, not bound");
+        assert_eq!(std::fs::read(&side).unwrap(), truncated, "left as it was");
+        std::fs::write(&side, &side_on_disk).unwrap();
+        // No prompt cache file: the lists have no rows to borrow; ignored with a line, and the side file is bound, so
+        // the next write replaces it.
+        std::fs::rename(&file, &away).unwrap();
+        let mut gm = retained_model(&m, 2, 64);
+        (gm.checkpoint_cache, gm.prompt_cache_deferred) = (true, true);
+        gm.load_prompt_cache(&file).unwrap();
+        assert!(gm.parked.is_empty() && gm.prompt_checkpoint_path.as_deref() == Some(side.as_path()), "nothing to attach to; bound all the same");
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
+        assert!(gm.save_prompt_cache_deferred().unwrap() && std::fs::read(&side).unwrap() != side_on_disk, "the stale side file gives way to the write");
+        std::fs::remove_file(&file).unwrap();
         std::fs::rename(&away, &file).unwrap();
+        // The prompt cache rewritten by a server without the flag, another conversation in its place: the lists
+        // match no state, the states have none; the side file is bound, so the next write replaces it.
+        {
+            let mut other = retained_model(&m, 2, 64);
+            other.prompt_cache_deferred = true;
+            other.load_prompt_cache(&away).unwrap();
+            other.prefill_cached(&[30, 31, 32, 33, 34, 35], 0, 5).unwrap();
+            assert!(other.save_prompt_cache_deferred().unwrap() && !away.with_extension("stratackpt").exists(), "without the flag no side file is written");
+        }
+        std::fs::copy(&away, &file).unwrap();
+        let mut gm = retained_model(&m, 2, 64);
+        (gm.checkpoint_cache, gm.prompt_cache_deferred) = (true, true);
+        gm.load_prompt_cache(&file).unwrap();
+        assert_eq!((beside(&gm), gm.prompt_checkpoint_path.as_deref()), (vec![(5, vec![])], Some(side.as_path())), "no list finds its state; bound all the same");
+        gm.prefill_cached(&[30, 31, 32, 33, 34, 35, 36], 0, 6).unwrap();
+        assert!(gm.save_prompt_cache_deferred().unwrap(), "the write");
+        assert_eq!(std::fs::read(&side).unwrap().len(), 24, "the stale lists are gone: a header and no list");
+        std::fs::write(&file, &prompt_cache_on_disk).unwrap();
+        std::fs::write(&side, &side_on_disk).unwrap();
+        // A crash between the two writes leaves the side file older: its lists pair with the newer, longer states.
+        {
+            let mut gm = retained_model(&m, 2, 64);
+            (gm.checkpoint_cache, gm.prompt_cache_deferred) = (true, true);
+            gm.load_prompt_cache(&file).unwrap();
+            gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14], 0, 7).unwrap();
+            assert!(gm.save_prompt_cache_deferred().unwrap());
+            assert_eq!(beside(&gm)[0], (7, vec![2, 4]));
+        }
+        std::fs::write(&side, &side_on_disk).unwrap();
+        let mut gm = retained_model(&m, 2, 64);
+        gm.checkpoint_cache = true;
+        gm.load_prompt_cache(&file).unwrap();
+        assert_eq!(beside(&gm), [(7, vec![2, 4]), (4, vec![2])], "the older lists beside the newer states");
+        std::fs::write(&file, &prompt_cache_on_disk).unwrap();
+        std::fs::write(&side, &side_on_disk).unwrap();
         // `--ctx-checkpoints 0`: nothing in the side file is the model's to use; not read, not bound.
         let mut gm = retained_model(&m, 2, 64);
         (gm.checkpoint_cache, gm.ck_max) = (true, 0);
         gm.load_prompt_cache(&file).unwrap();
-        assert_eq!((beside(&gm), gm.prompt_checkpoint_path.is_none()), (vec![(5, vec![]), (7, vec![])], true), "the prompt cache's states, none of the side file's checkpoints");
+        assert_eq!((beside(&gm), gm.prompt_checkpoint_path.is_none()), (vec![(4, vec![]), (6, vec![])], true), "the prompt cache's states, none of the side file's checkpoints");
         // A set kept across an unload is written to both files by the server's write.
         std::fs::remove_file(&file).unwrap();
         std::fs::remove_file(&side).unwrap();
