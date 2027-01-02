@@ -2546,6 +2546,68 @@ mod tests {
         assert_eq!(gm.parked.len(), 2, "the parked states evict each other within cache_ram alone");
     }
 
+    /// With a budget of their own (`nano_checkpoint_ram`, `--nano-checkpoint-ram`) the checkpoints and the parked
+    /// conversations no longer share `cache_ram`: parked conversations filling it never make a checkpoint go, nor a
+    /// full checkpoint budget a parked state; for a new checkpoint the oldest goes, the current slot's first, then the
+    /// least recently used slot's; 0 is the shared budget of the test above.
+    #[test]
+    fn checkpoints_have_their_own_budget_besides_cache_ram() {
+        let path = write_tiny_qwen3_gguf("own_budget");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 3).unwrap();
+        let ids: Vec<u32> = (100..164).collect();
+        gm.ck_max = 8;
+        let parked = |base: u32, n: usize, bytes: usize| super::super::Parked {
+            ids: (base..base + n as u32).collect(), owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; bytes]], kv: vec![] }], checkpoints: vec![],
+        };
+        let at = |gm: &GpuModel<'_>| gm.checkpoints.iter().filter(|c| !c.sys).map(super::super::Checkpoint::n).collect::<Vec<_>>();
+        let count = |gm: &GpuModel<'_>, s: usize| if s == gm.cur { gm.checkpoints.iter().filter(|c| !c.sys).count() }
+            else { gm.seqs[s].checkpoints.iter().filter(|c| !c.sys).count() };
+        // Parked conversations fill `cache_ram` (4090 of 4096 B): a checkpoint is taken all the same, in its own budget.
+        gm.cache_ram = 4096;
+        gm.nano_checkpoint_ram = 2000;
+        gm.parked = vec![parked(1000, 10, 2045), parked(2000, 20, 2045)];
+        gm.checkpoint(&ids[..10]).unwrap();
+        assert_eq!(at(&gm), [10], "a checkpoint over a full cache_ram");
+        assert_eq!(gm.parked.len(), 2);
+        // The budget (1100 B) holds one of 1040 B plus a new one of 80 B, not the old one too: the oldest goes.
+        gm.nano_checkpoint_ram = 1100;
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.checkpoint(&ids[..20]).unwrap();
+        assert_eq!(at(&gm), [20], "the oldest checkpoint went for the new one");
+        assert_eq!(gm.all_checkpoint_bytes(), 80);
+        // The budget full across slots (two of 1040 B in 2080): a new one in the current slot drops that slot's own
+        // first, else the one of the slot made current least recently; a parked state never.
+        gm.parked = vec![parked(1000, 10, 1400)];
+        gm.checkpoints.clear();
+        gm.use_slot(1);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(2);
+        gm.checkpoints = vec![fake_checkpoint(&ids, 10, 1000)];
+        gm.use_slot(0);
+        gm.nano_checkpoint_ram = 2080;
+        gm.checkpoint(&ids[..10]).unwrap();
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (1, 0, 1));
+        assert_eq!(gm.parked.len(), 1, "a parked state is never dropped for a checkpoint");
+        // Parked states over `cache_ram` (2800 B) evict each other; the checkpoints are not touched.
+        gm.cache_ram = 2800;
+        gm.insert_parked(parked(3000, 30, 1400));
+        gm.insert_parked(parked(4000, 40, 1400));
+        assert_eq!(gm.parked.iter().map(|p| p.ids[0]).collect::<Vec<_>>(), [4000, 3000], "the parked states evict each other within cache_ram");
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (1, 0, 1));
+        // Without the budget the two share `cache_ram`, parked conversations first: the same 40 B is not taken.
+        gm.nano_checkpoint_ram = 0;
+        gm.parked = vec![parked(1000, 10, 2045), parked(2000, 20, 2045)];
+        gm.checkpoints.clear();
+        gm.cache_ram = 4096;
+        gm.checkpoint(&ids[..10]).unwrap();
+        assert!(at(&gm).is_empty(), "40 B over a full shared budget: not taken");
+        assert_eq!((count(&gm, 0), count(&gm, 1), count(&gm, 2)), (0, 0, 0), "and the parked conversations take precedence over any slot's checkpoint");
+        assert_eq!(gm.parked.len(), 2);
+    }
+
     /// Taking a checkpoint back parks the state the slot holds first, and in the shared budget that may drop the
     /// oldest checkpoints to fit `cache_ram` (`insert_parked`): the checkpoint the prompt continues is then found
     /// again by its position, not restored through an index that has moved; without it the prompt starts over.

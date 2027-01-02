@@ -230,6 +230,39 @@ fn checkpoints_outlive_sessions_and_go_with_a_failed_slot() {
     }
 }
 
+/// A budget of their own (`nano_checkpoint_ram`, `--nano-checkpoint-ram`): `auto` is what `--ctx-checkpoints` needs
+/// at the context's end, in whole MB rounded up; a budget below one checkpoint takes none, said once at load; one
+/// that holds a checkpoint takes them apart from `cache_ram`, which takes none at 0 without the budget.
+#[test]
+fn a_checkpoint_budget_below_one_takes_none_and_auto_is_the_need() {
+    let f = model_file(false, true);
+    let g = Gguf::open(&f.0).unwrap();
+    let m = Model::load(&g).unwrap();
+    let (mut gm, _ctl) = load(&m, 1, 1);
+    let per = gm.ck_bytes_at(256);
+    assert!(per > 0, "the model has recurrent layers to save");
+    assert_eq!(gm.checkpoint_ram_auto(4), (4 * per + (1 << 20) - 1) >> 20);
+    assert_eq!(gm.checkpoint_ram_auto(0), 0);
+    // Below one checkpoint at the context's end: none, whatever `--cache-ram` is.
+    gm.nano_checkpoint_ram = per - 1;
+    gm.set_ctx_checkpoints(4, 8);
+    assert_eq!(gm.ck_max, 0);
+    // One holds: taken apart from `cache_ram`, which keeps no parked conversation at 0.
+    gm.nano_checkpoint_ram = per;
+    gm.cache_ram = 0;
+    gm.set_ctx_checkpoints(4, 8);
+    assert_eq!((gm.ck_max, gm.ck_step), (4, 8));
+    gm.checkpoint(&prompt(0, 10)).unwrap();
+    assert_eq!(gm.checkpoints.iter().filter(|c| !c.sys).count(), 1, "a checkpoint in its own budget");
+    // Without the budget the checkpoints live in `cache_ram`: none at 0.
+    gm.nano_checkpoint_ram = 0;
+    gm.set_ctx_checkpoints(4, 8);
+    assert_eq!(gm.ck_max, 4);
+    gm.checkpoints.clear();
+    gm.checkpoint(&prompt(0, 10)).unwrap();
+    assert!(gm.checkpoints.iter().all(|c| c.sys), "none within a cache_ram of 0");
+}
+
 /// A failure after each kind of kernel, on each card. Every slot with a step under way gets an error and starts
 /// over; the others go on; and what comes next has the bits of a model that never failed.
 #[test]
