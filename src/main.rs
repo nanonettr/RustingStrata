@@ -683,10 +683,11 @@ struct Hosting {
     #[arg(long)]
     nano_keep_cache_on_unload: bool,
     /// Save the context checkpoints of the cached conversations too: beside each prompt cache file
-    /// (`--prompt-cache`), a `<name>.stratackpt` file with the checkpoints of the newest parked states, written
-    /// whenever the prompt cache is written under `--nano-auto-save-cache` and read with it at a load. A request
-    /// that rewrites a conversation then resumes from its checkpoint after a restart or an unload, as it does while
-    /// the model stays loaded. Needs `--prompt-cache` and `--nano-auto-save-cache`.
+    /// (`--prompt-cache`), a `<name>.stratackpt` file with the checkpoints of the newest parked conversations (the
+    /// checkpoints alone; their states and K/V rows stay in the prompt cache file), written whenever the prompt
+    /// cache is written under `--nano-auto-save-cache` and read with it at a load. A request that rewrites a
+    /// conversation then resumes from its checkpoint after a restart or an unload, as it does while the model
+    /// stays loaded. Needs `--prompt-cache` and `--nano-auto-save-cache`.
     #[arg(long)]
     nano_checkpoint_cache: bool,
     /// The model name in `/v1/models` and in the replies, whatever file is loaded [default: the file name]. Clients

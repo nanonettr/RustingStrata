@@ -1045,7 +1045,7 @@ fn file_fingerprint(path: &std::path::Path) -> Option<u64> {
 }
 
 /// `--nano-checkpoint-cache`: the file beside a prompt cache file that holds the context checkpoints of its states
-/// (`GpuModel::write_checkpoint_states`): the prompt cache's path with `.stratapc` replaced by `.stratackpt`, any
+/// (`GpuModel::write_checkpoint_lists`): the prompt cache's path with `.stratapc` replaced by `.stratackpt`, any
 /// other path with `.stratackpt` appended. A second file, so the prompt cache itself stays what upstream reads and
 /// writes; its temporary name on a write (`<side>.tmp`) cannot be the prompt cache's.
 pub fn checkpoint_cache_path(prompt_cache: &std::path::Path) -> std::path::PathBuf {
@@ -1231,9 +1231,10 @@ pub struct GpuModel<'a> {
     /// `prompt_cache_dirty`, and the server writes through `save_prompt_cache_deferred` once no chat request ran
     /// for a while and before the model goes. Off (upstream): written where the state changes.
     pub prompt_cache_deferred: bool,
-    /// `--nano-checkpoint-cache` (the server's flag): the context checkpoints beside the parked states are written to
-    /// a side file of the prompt cache (`checkpoint_cache_path`) whenever the prompt cache is written, and read with
-    /// it at a load. Off (upstream): checkpoints never reach disk.
+    /// `--nano-checkpoint-cache` (the server's flag): a park moves the slot's context checkpoints within the state
+    /// beside the copy (`snapshot_saved_parking`), and those beside the parked states are written to a side file of
+    /// the prompt cache (`checkpoint_cache_path`) whenever the prompt cache is written, and read with it at a load.
+    /// Off (upstream): a park leaves them in the slot, and checkpoints never reach disk.
     pub checkpoint_cache: bool,
     /// The side file `checkpoint_cache` bound to `prompt_cache_path` at a load that read it (or found none): where
     /// `save_prompt_cache` writes the checkpoints. `None` while the flag is off, without `--prompt-cache`, for a model
@@ -5297,7 +5298,7 @@ impl<'a> GpuModel<'a> {
     /// Write `entries` to `path` (a temporary file, fsynced, renamed over the old file, then the parent directory
     /// fsynced), in the format `read_states` reads, under `fingerprint`: the model's `prompt_cache_fingerprint`, or
     /// the one a `Retained` carries. Version 3 records the `sys` flag per entry; the checkpoints beside a state are
-    /// not in it (`write_checkpoint_states`).
+    /// not in it (`write_checkpoint_lists`).
     fn write_states(fingerprint: u64, path: &std::path::Path, entries: &[&Parked]) -> anyhow::Result<()> {
         use std::io::Write;
         let mut w = Self::cache_writer(path)?;

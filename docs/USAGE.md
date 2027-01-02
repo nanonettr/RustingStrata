@@ -473,7 +473,7 @@ with the Qwen-family models only.
 | `--slot-save-path DIR`, `--prompt-cache PATH` | none | See [Prompt caching](#prompt-caching). |
 | `--nano-auto-save-cache SECONDS` | off | Writes the prompt cache after this idle time, before the server stops and before a kept cache is dropped for another model — never at an unload. See [Prompt caching](#prompt-caching). |
 | `--nano-keep-cache-on-unload` | off | Keeps the prompt cache in RAM while no model is loaded, across an unload or a model switch; the next load of the same model takes it back. See [Prompt caching](#prompt-caching). |
-| `--nano-checkpoint-cache` | off | Saves the context checkpoints of the cached conversations beside each prompt cache file (`<name>.stratackpt`), written and read with it under `--nano-auto-save-cache`; a rewritten conversation resumes from its checkpoint after a restart too. Needs both flags. See [Prompt caching](#prompt-caching). |
+| `--nano-checkpoint-cache` | off | Saves the context checkpoints of the cached conversations beside each prompt cache file (`<name>.stratackpt`, the checkpoints alone), written and read with it under `--nano-auto-save-cache`; a rewritten conversation resumes from its checkpoint after a restart too. Needs both flags. See [Prompt caching](#prompt-caching). |
 | `--api-keys FILE`, `--usage-log FILE` | none | Customer keys and the request log. See [HOSTING.md](HOSTING.md). |
 
 - `--auto-unload 600` frees the VRAM and the process memory after 600 seconds. The next chat request loads the model
@@ -732,16 +732,18 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   flag an unload drops everything, as before. Nothing survives the process: for a restart there is `--prompt-cache`,
   and `--nano-checkpoint-cache` for the checkpoints.
 - `--nano-checkpoint-cache` saves the context checkpoints too (see [Context checkpoints](#context-checkpoints)):
-  beside each `--prompt-cache` file, a second file with the same name and `.stratackpt` holds the newest parked
-  conversations that have checkpoints, each as the prompt cache file records it, with its checkpoints. It is written
-  right after the prompt cache file, so only at the moments of `--nano-auto-save-cache` — never while a chat request
-  runs — and read with it at a load: a request that rewrites or compacts a conversation resumes from its checkpoint
-  after a restart or an unload as it does while the model stays loaded. The server refuses to start without
-  `--prompt-cache` and `--nano-auto-save-cache`. An unreadable or incompatible `.stratackpt` file is left untouched
-  with a warning and the prompt cache is loaded without its checkpoints: delete it, or use a new path. The prompt
-  cache file itself is unchanged; a server without the flag reads it as before and ignores the side file. The side
-  file repeats each conversation's state (a checkpoint's K/V rows are its own), so the folder holds up to twice the
-  prompt cache's size.
+  beside each `--prompt-cache` file, a second file with the same name and `.stratackpt` holds the checkpoints of the
+  newest parked conversations that have any — the checkpoints alone, no conversation state and no K/V rows, which
+  stay in the prompt cache file. It is written right after the prompt cache file, so only at the moments of
+  `--nano-auto-save-cache` — never while a chat request runs — and read with it at a load: each conversation's
+  checkpoints are joined to its state in the prompt cache file, and a request that rewrites or compacts a
+  conversation resumes from its checkpoint after a restart or an unload as it does while the model stays loaded.
+  Checkpoints whose conversation is not in the prompt cache file are ignored with a note (without its state they
+  have no K/V rows); the next write replaces the file. The server refuses to start without `--prompt-cache` and
+  `--nano-auto-save-cache`. An unreadable or incompatible `.stratackpt` file is left untouched with a warning and
+  the prompt cache is loaded without its checkpoints: delete it, or use a new path. The prompt cache file itself
+  is unchanged; a server without the flag reads it as before and ignores the side file. The side file is about the
+  size of the checkpoints in it, a fraction of the prompt cache file.
 - With customer keys, each key reuses only its own cached conversations. See [HOSTING.md](HOSTING.md).
 
 ### Context checkpoints
@@ -757,18 +759,21 @@ part it keeps. The answer is the same as without checkpoints. `--ctx-checkpoints
   It lives in `--cache-ram` with the parked conversations, which take precedence: when a parked conversation needs
   room, the oldest checkpoint goes first. A slot keeps at most `--ctx-checkpoints`; `--cache-ram 0` keeps none.
   `STRATA_VERBOSE=1` prints a `checkpoint:` line per checkpoint with its size and time.
-- When its conversation's state is parked, the checkpoints within it move beside the parked copy: a request that
-  rewrites or compacts the history then resumes from the checkpoint beside the parked state (its K/V rows go back
-  to the slot with the checkpoint's state), whether or not the slot still held the conversation.
+- Under `--nano-checkpoint-cache`, when its conversation's state is parked, the checkpoints within it move beside
+  the parked copy: a request that rewrites or compacts the history then resumes from the checkpoint beside the
+  parked state (its K/V rows go back to the slot with the checkpoint's state), whether or not the slot still held
+  the conversation. Without the flag a park leaves them in the slot and such a request resumes from the live one;
+  `--nano-keep-cache-on-unload` alone moves them only at an unload, so after a reload a kept conversation's
+  checkpoints are served from beside its state.
 - The checkpoints of a slot go with the K/V rows they name: when the slot is reset, when a parked conversation is
   taken back, and when a K/V window starts. Those past the position a request starts from go with it.
 - Under `--parallel`, a request goes to the slot whose state it continues the furthest, a checkpoint included, so a
   rewritten or compacted request lands on its conversation's slot. Checkpoints are taken at chunk boundaries: a
   `--checkpoint-min-step` below `--chunk` gives one every chunk.
 - Not with `--rpc`, a K/V window, image prompts, or a model split over two devices under `--parallel 1` (that
-  pipelined prefill takes none). Saved to disk only by `--nano-checkpoint-cache`, beside their conversation's parked
-  state (with its K/V rows, which the checkpoints need); `--nano-keep-cache-on-unload` keeps them in RAM across an
-  unload. Not in slot files (`--slot-save-path`).
+  pipelined prefill takes none). Saved to disk only by `--nano-checkpoint-cache` (the checkpoints alone; the K/V
+  rows they need are their conversation's state in the prompt cache file); `--nano-keep-cache-on-unload` keeps
+  them in RAM across an unload, beside the parked state. Not in slot files (`--slot-save-path`).
 
 ### Slot save and restore
 
