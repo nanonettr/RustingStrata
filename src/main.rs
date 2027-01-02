@@ -191,6 +191,10 @@ struct Engine {
     /// writes (`runner`); not a flag of the engine.
     #[arg(skip)]
     checkpoint_cache: bool,
+    /// serve: the server's `Serving::writing`, set before the runner is built, so that the write before a kept
+    /// prompt cache is dropped for another model's load (`runner`) is waited for by the stop watcher; not a flag.
+    #[arg(skip)]
+    writing: Option<std::sync::Arc<std::sync::atomic::AtomicBool>>,
     /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     temp: Option<f32>,
@@ -1633,7 +1637,11 @@ impl Engine {
                 // it is dropped, and the file is read as it would have been.
                 Some(field) => {
                     let t = Instant::now();
-                    match r.save_before_drop(path.as_deref()) {
+                    // Under the server's `writing`, so that a stop during the write waits for it (`Serving::writing`).
+                    if let Some(w) = &self.writing { w.store(true, Relaxed); }
+                    let saved = r.save_before_drop(path.as_deref());
+                    if let Some(w) = &self.writing { w.store(false, Relaxed); }
+                    match saved {
                         Ok(true) => say!("prompt cache: written before another model loads ({:.1} s)", t.elapsed().as_secs_f64()),
                         Ok(false) => {}
                         Err(e) => say!("warning: could not save prompt cache: {e:#}"),
@@ -7888,6 +7896,8 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         // fails leaves it for the next, and a runner that took none (CPU) does not keep it.
         engine.retained = s.retained.lock().unwrap().take();
         engine.checkpoint_cache = s.checkpoint_cache;
+        // The write before that set is dropped for another model's load runs under `Serving::writing`.
+        engine.writing = Some(s.writing.clone());
         let run = engine.text_runner(&m, model);
         if run.is_err() { *s.retained.lock().unwrap() = engine.retained.take(); }
         engine.retained = None;
