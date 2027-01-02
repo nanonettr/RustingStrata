@@ -5143,7 +5143,7 @@ impl<'a> GpuModel<'a> {
                 self.insert_parked(pk);
             } else {
                 // Nothing parked: the slot keeps its state, and its checkpoints.
-                self.checkpoints.extend(checkpoints);
+                for c in checkpoints { self.insert_checkpoint(c); }
             }
         }
         self.persist_parked();
