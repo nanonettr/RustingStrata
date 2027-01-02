@@ -717,7 +717,8 @@ reports it as `usage.prompt_tokens_details.cached_tokens`.
   prompt cache kept across an unload is dropped because another model (or another `--ctx`, `--kv`, ...) loads — to
   the file of the model it came from, which the next load then reads as before. An unload writes nothing: with
   `--nano-keep-cache-on-unload` the cache stays in RAM until one of those moments; without it, what changed since
-  the last write is lost at an unload, as the model's whole cache is. `0` keeps only the last two moments. Without
+  the last write is lost at an unload, as the model's whole cache is (the server says so at start). `0` keeps only
+  the last two moments. Without
   the flag the file is written after every request that saved a state and after every park. Under the flag Ctrl+C
   (and Ctrl+Break) stop the server cleanly, like SIGTERM: the request in progress ends, the cache is written, then
   the server exits; on Windows a closing console window leaves the write little time, so stop it with Ctrl+C. A

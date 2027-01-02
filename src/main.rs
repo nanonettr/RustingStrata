@@ -4596,6 +4596,11 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             if host.nano_auto_save_cache.is_some() && engine.prompt_cache.is_none() && routed.iter().all(|r| r.engine.prompt_cache.is_none()) {
                 say!("note: --nano-auto-save-cache writes nothing without --prompt-cache");
             }
+            if let Some(why) = nano_auto_save_without_keep_cache(host.nano_auto_save_cache, host.nano_keep_cache_on_unload,
+                engine.prompt_cache.is_some() || routed.iter().any(|r| r.engine.prompt_cache.is_some()))
+            {
+                say!("warning: {why}");
+            }
             let api_key = api_key.or_else(|| std::env::var("STRATA_API_KEY").ok());
             anyhow::ensure!(api_key.as_ref().is_none_or(|k| !k.is_empty()), "empty API key");
             let no_webui = host.no_webui;
@@ -8033,6 +8038,14 @@ fn nano_checkpoint_cache_refusal(on: bool, auto_save: Option<u64>, prompt_cache:
     None
 }
 
+/// `--nano-auto-save-cache` without `--nano-keep-cache-on-unload` (and with a prompt cache to lose): the policy
+/// writes nothing at an unload, and the model's whole cache goes with it, so what changed since the last write is
+/// lost. Said once at start; the two flags together keep the set in RAM for the next load.
+fn nano_auto_save_without_keep_cache(auto_save: Option<u64>, keep: bool, prompt_cache: bool) -> Option<&'static str> {
+    (auto_save.is_some() && !keep && prompt_cache).then_some(
+        "--nano-auto-save-cache without --nano-keep-cache-on-unload: an unload (POST /api/unload, --auto-unload) drops what changed since the last write; add --nano-keep-cache-on-unload to keep it in RAM for the next load")
+}
+
 /// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn checkpoint_profiles(g: &GpuModel) {
     for part in g.parts() {
@@ -11362,6 +11375,19 @@ mod prompt_cache_path_tests {
         let tmp = |p: &Path| { let mut t = p.as_os_str().to_os_string(); t.push(".tmp"); PathBuf::from(t) };
         assert_ne!(tmp(&pc), tmp(&ck), "the two temporary names cannot collide");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// The warning for `--nano-auto-save-cache` without `--nano-keep-cache-on-unload`: only with a prompt cache to
+    /// lose; never with both flags, nor without the policy, nor without `--prompt-cache` (its own note).
+    #[test]
+    fn nano_auto_save_cache_without_keep_cache_is_warned_about() {
+        let warn = super::nano_auto_save_without_keep_cache;
+        let said = warn(Some(300), false, true).expect("the policy alone loses an unload's changes");
+        assert!(said.starts_with("--nano-auto-save-cache without --nano-keep-cache-on-unload") && said.contains("add --nano-keep-cache-on-unload"), "{said}");
+        assert!(warn(Some(0), false, true).is_some(), "0 is the policy too");
+        assert_eq!(warn(Some(300), true, true), None, "both flags: the set stays in RAM");
+        assert_eq!(warn(None, false, true), None, "upstream's writes: nothing is deferred");
+        assert_eq!(warn(Some(300), false, false), None, "no prompt cache, nothing to lose");
     }
 
     #[test]
