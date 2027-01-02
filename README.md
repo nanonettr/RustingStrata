@@ -22,6 +22,18 @@ step and no ggml for language inference. It has a chat page and an OpenAI-compat
 
 See the [support table](docs/MODELS.md#architectures) for GPU compatibility, decoding options and model limits.
 
+## Supported codec models (10× smaller historical KV cache)
+
+[Specific Codecs on Hugging Face](https://huggingface.co/collections/rusting-studio/specific-codecs-6b380a3299d3dc65db53730f) · [How to serve with `--kv-codec`](docs/QWEN4-KV-CODEC.md)
+
+- Qwen4-35B-A3B [UD-Q4_K_M](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q4-K-M-codec)
+- Qwen4-35B-A3B [UD-Q5_K_M](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q5-K-M-codec)
+- Qwen4-35B-A3B [UD-Q6_K](https://huggingface.co/rusting-studio/Qwen4-35B-A3B-UD-Q6-K-codec)
+
+Match the codec to your GGUF. For a local GPU split, see [multi-GPU serving](docs/QWEN4-KV-CODEC.md#split-a-model-across-local-gpus). Older prompt tokens use 2 KiB each during decode, down from 20 KiB in F16.
+Codec prefill defaults to Q8. Use `--kv q4` to save more space or `--kv f16` for the original path.
+Short prompts can use more memory, and accuracy and speed can change.
+
 ## Install
 
 ```powershell
@@ -144,6 +156,7 @@ that the chat page found in the Hugging Face or llama.cpp cache stay there.
 [Browse the guides](docs/README.md) or go straight to
 [CLI flags](docs/USAGE.md#flags), [server API](docs/USAGE.md#server-api),
 [hosting](docs/HOSTING.md) or [calibration](docs/CALIBRATION.md).
+
 
 Want to test KVBits? [Try the experimental Qwen3-4B examples](docs/KVBITS.md)
 to compare decode speed, VRAM and next-token agreement.
