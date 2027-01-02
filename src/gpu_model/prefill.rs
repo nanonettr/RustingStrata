@@ -711,8 +711,8 @@ impl GpuModel<'_> {
     }
 
     /// The start of `prefill_cached`: return to the longest state that `tokens[..keep]` continues — the saved one, the
-    /// `sys` stash, a context checkpoint or a parked state — and return its length. The checkpoints past it go: this
-    /// prompt rewrites their K/V rows.
+    /// `sys` stash, a context checkpoint (live, or beside a parked state: `unpark_at`) or a parked state — and return
+    /// its length. The checkpoints past it go: this prompt rewrites their K/V rows.
     pub(super) fn cache_begin(&mut self, tokens: &[u32], keep: usize) -> anyhow::Result<usize> {
         // A text prompt: positions are KV rows again (after an image prompt they were offset).
         self.rope_offset = 0;
@@ -736,16 +736,24 @@ impl GpuModel<'_> {
         crate::detail!("cache_begin: keep {keep} of {} windowed {win} | saved {hit} (owner {} vs {own}, cvec {} vs {cv}) | stash {stashed} | checkpoints {} {:?}, best {ckn} | parked {} {:?}",
             tokens.len(), self.saved_owner, self.saved_cvec, self.checkpoints.len(),
             self.checkpoints.iter().map(|c| (c.n(), c.owner, c.sys, c.cvec)).collect::<Vec<_>>(), self.parked.len(),
-            self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len())).collect::<Vec<_>>());
+            self.parked.iter().map(|p| (p.owner, p.cvec, p.ids.len(), p.checkpoints.iter().map(|c| c.n()).collect::<Vec<_>>())).collect::<Vec<_>>());
         // The longest parked state this prompt continues and whose buffers this prompt's shape still fits (an image
         // prompt leaves the head aside, so a state parked with it is skipped, not dropped: the text prompt that
         // follows takes it back). One parked by another conversation is left for that conversation's own prompt.
-        let best = self.parked.iter().enumerate().filter(|(_, p)| p.owner == own && p.cvec == cv && tokens[..keep].starts_with(&p.ids) && self.parked_fits(p))
-            .max_by_key(|(_, p)| p.ids.len()).map(|(i, p)| (i, p.ids.len()))
+        // A state with context checkpoints beside it is a candidate at each of them too: its K/V rows `[0..n)` are
+        // the checkpoint's (`unpark_at` returns to it and keeps the state parked).
+        let parked_fits = |p: &super::Parked| p.owner == own && p.cvec == cv && self.parked_fits(p);
+        let best = self.parked.iter().enumerate().filter(|(_, p)| parked_fits(p))
+            .filter_map(|(i, p)| {
+                if tokens[..keep].starts_with(&p.ids) { return Some((i, p.ids.len())) }
+                p.checkpoints.iter().filter(|c| !c.sys && c.owner == own && c.cvec == cv && tokens[..keep].starts_with(&c.ids))
+                    .map(|c| (i, c.n())).max_by_key(|&(_, n)| n)
+            })
+            .max_by_key(|&(_, n)| n)
             .filter(|&(_, n)| n > local);
         let reused = if let Some((i, n)) = best {
             let copy = self.parked[i].sys.then(|| self.parked[i].clone());
-            self.unpark(i)?;
+            if n < self.parked[i].ids.len() { self.unpark_at(i, n)? } else { self.unpark(i)? }
             if let Some(c) = copy { self.insert_parked(c); }
             n
         } else if extends && hit >= stashed && hit >= ckn {
@@ -753,15 +761,24 @@ impl GpuModel<'_> {
             hit
         } else if ckn > stashed {
             // The state the slot holds is parked for its own conversation (a kept reply too: the stash it sits on is
-            // past this checkpoint and goes below), then the checkpoint's state is taken back.
-            // Parking may drop the oldest checkpoints to fit `cache_ram`: the chosen one may have moved or gone, so
-            // it is found again by its position, owner and tokens; without it the prompt goes on from the stash, or
-            // starts over.
+            // past this checkpoint and goes below), then the checkpoint's state is taken back. Parking may drop the
+            // oldest checkpoints to fit `cache_ram`: the chosen one may have gone, so it is found again by its
+            // position, owner and tokens: live when the park kept nothing (over `cache_ram`), else beside the copy it
+            // just made, as every park moves the checkpoints within the state there. Without it the prompt goes on
+            // from the stash, or starts over.
             self.park_conversation()?;
-            match self.checkpoints.iter().position(|c| !c.sys && c.owner == own && c.n() == ckn && tokens[..keep].starts_with(&c.ids)) {
+            let found = |c: &super::Checkpoint| !c.sys && c.owner == own && c.cvec == cv && c.n() == ckn && tokens[..keep].starts_with(&c.ids);
+            let live = self.checkpoints.iter().position(|c| found(c));
+            let beside = self.parked.iter().enumerate()
+                .filter(|(_, p)| p.owner == own && p.cvec == cv && self.parked_fits(p))
+                .find_map(|(i, p)| p.checkpoints.iter().any(|c| found(c)).then_some(i));
+            match live {
                 Some(i) => { self.restore_checkpoint(i)?; ckn }
-                None if stashed > 0 => { self.unstash()?; stashed }
-                None => { self.reset()?; 0 }
+                None => match beside {
+                    Some(i) => { self.unpark_at(i, ckn)?; ckn }
+                    None if stashed > 0 => { self.unstash()?; stashed }
+                    None => { self.reset()?; 0 }
+                },
             }
         } else if stashed > 0 {
             // A shared prefix can also start a different conversation under
@@ -3069,24 +3086,25 @@ mod tests {
             let mut gm = retained_model(&m, 2, 64);
             gm.load_prompt_cache(&file).unwrap();
             two_conversations(&mut gm);
+            // Each prompt's end parked its state with the checkpoints within it beside it (as every park does) and
+            // wrote it, as before (`sync_saved_to_prompt_cache`); the slots hold none live.
+            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])]);
             gm.use_slot(0);
-            assert_eq!(live(&gm), [2, 4]);
+            assert!(live(&gm).is_empty());
             gm.use_slot(1);
-            assert_eq!(live(&gm), [2]);
-            // Each prompt's end parked its state and wrote it, as before (`sync_saved_to_prompt_cache`).
-            assert_eq!(beside(&gm), [(4, vec![]), (6, vec![])]);
+            assert!(live(&gm).is_empty(), "a park moves the checkpoints within the state beside its copy");
             assert!(file.exists() && !gm.prompt_cache_dirty);
             let on_disk = std::fs::read(&file).unwrap();
             gm.park_all_slots().unwrap();
-            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "each state with the checkpoints within it beside it");
-            assert!(live(&gm).is_empty(), "the checkpoints moved out of the slots");
-            assert_eq!(std::fs::read(&file).unwrap(), on_disk, "nothing new to write: the file holds both states already");
+            assert_eq!(beside(&gm), [(4, vec![2]), (6, vec![2, 4])], "the unload park finds every state parked with its checkpoints already");
+            assert!(live(&gm).is_empty(), "nothing left in the slots");
+            assert_eq!(std::fs::read(&file).unwrap(), on_disk, "nothing new to write: nothing changed");
             let r = gm.take_retained().unwrap();
             assert!(gm.parked.is_empty(), "the set is the server's now, not the model's");
             r
         };
         assert_eq!((retained.states(), retained.checkpoints()), (2, 3));
-        assert!(!retained.dirty(), "the unload park wrote the file, as every park does without the policy");
+        assert!(!retained.dirty(), "nothing changed since the write at each prompt's end");
         let beside_bytes: Vec<usize> = retained.parked.iter().flat_map(|p| p.checkpoints.iter().map(super::super::Checkpoint::bytes)).collect();
         assert_eq!(retained.bytes(), retained.parked.iter().map(|p| p.bytes()).sum::<usize>() + beside_bytes.iter().sum::<usize>());
         // The same load: the set goes back in, the file is not read (it is deleted here to prove it).
@@ -3099,17 +3117,19 @@ mod tests {
         assert!(!file.exists(), "the file is not read, and nothing is written for it");
         assert!(!gm.prompt_cache_dirty, "a clean set goes back in clean: nothing is owed");
         assert_eq!(gm.prompt_cache_path.as_deref(), Some(file.as_path()), "later writes go where they would have");
-        // A's next turn takes its state back where it was before the unload, with its checkpoints live again.
+        // A's next turn takes its state back where it was before the unload and goes on: its checkpoints come back
+        // with it and end beside its new state, as every prompt's end parks it.
         let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14], 0, 7).unwrap();
         assert_eq!(reused, 6, "A resumes from its state as before the unload");
-        assert_eq!(live(&gm), [2, 4], "A's checkpoints came back with its state");
-        // B: its state and its checkpoint; then a turn that keeps only the first two tokens of B resumes from it.
+        assert_eq!(beside(&gm), [(7, vec![2, 4]), (4, vec![2])], "A's checkpoints went with its state; B's are still beside B's");
+        // B: its state and its checkpoint; then a turn that keeps only the first two tokens of B resumes from it,
+        // beside the parked state (the slot holds B's longer state).
         let (_, reused) = gm.prefill_cached(&[7, 8, 9, 10, 21, 22], 0, 5).unwrap();
         assert_eq!(reused, 4);
-        assert_eq!(live(&gm), [2]);
+        assert_eq!(beside(&gm), [(5, vec![2]), (7, vec![2, 4])]);
         let (_, reused) = gm.prefill_cached(&[7, 8, 30, 31], 0, 3).unwrap();
         assert_eq!(reused, 2, "a branch inside B resumes from the checkpoint that crossed the unload");
-        assert_eq!(live(&gm), [2]);
+        assert_eq!(beside(&gm)[0], (3, vec![2]), "and its own state is parked with the checkpoint");
         // Another identity: `--ctx`, then `--ctx-checkpoints`, differ; the set is dropped by the caller.
         let under = |ctx: usize, ck_max: usize| {
             let mut o = retained_model(&m, 2, ctx);
@@ -3231,7 +3251,7 @@ mod tests {
         assert!(!r.save().unwrap(), "nothing changed: no second write");
         let mut fresh = retained_model(&m, 2, 64);
         fresh.load_prompt_cache(&file).unwrap();
-        assert_eq!(beside(&fresh), [(4, vec![]), (6, vec![])], "a load of the same identity reads it as the model's own write; the checkpoints reach no file yet");
+        assert_eq!(beside(&fresh), [(4, vec![]), (6, vec![])], "a load of the same identity reads it as the model's own write; without --nano-checkpoint-cache the checkpoints reach no file");
         let mut other = retained_model(&m, 2, 32);
         assert!(other.load_prompt_cache(&file).is_err(), "another --ctx: the file is not its");
         // A load of another identity drops the set: one write to its own file first, wherever the load reads from.
@@ -3264,6 +3284,86 @@ mod tests {
         gm.park_all_slots().unwrap();
         assert!(gm.take_retained().is_none(), "nothing parked: nothing to keep");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A park of a slot's saved state moves the context checkpoints within it beside the copy (`snapshot_saved_parking`):
+    /// the slot's live list holds them only while no copy of their state is parked. A prompt that keeps only the first
+    /// part of the conversation then resumes from the checkpoint beside the parked state (`unpark_at`): the state's
+    /// K/V rows `[0..n)` and the checkpoint's buffers go to the slot, the state stays parked for a prompt that
+    /// continues it, and the checkpoints within `n` are the slot's live ones again. Without a copy parked (no
+    /// `--prompt-cache`), the live checkpoint serves through the copy `cache_begin` parks first. The next turn's
+    /// longer state inherits the checkpoints of the shorter ones it replaces.
+    #[test]
+    fn a_park_moves_the_checkpoints_beside_the_copy_and_a_rewrite_resumes_from_there() {
+        let path = write_tiny_mtp_gguf("pc_beside", 0);
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let dir = std::env::temp_dir().join(format!("strata_pc_beside_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let file = dir.join("beside.stratapc");
+        // With `--prompt-cache` (deferred, so no write gets in the way) each prompt's end parks its state.
+        let mut gm = retained_model(&m, 1, 64);
+        gm.prompt_cache_deferred = true;
+        gm.load_prompt_cache(&file).unwrap();
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
+        assert_eq!(reused, 0);
+        assert_eq!((live(&gm), beside(&gm)), (vec![], vec![(6, vec![2, 4])]), "the prompt's end parked its state with its checkpoints beside it");
+        // A rewrite keeping four tokens: from the checkpoint at 4 beside the parked state, which stays parked.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 30, 31], 0, 4).unwrap();
+        assert_eq!(reused, 4, "resumed from the checkpoint beside the parked state");
+        assert_eq!((gm.saved_ids.clone(), gm.saved_pos), (vec![1, 2, 3, 4], 4));
+        assert_eq!(live(&gm), [2, 4], "the checkpoints within the position are the slot's again");
+        assert_eq!(beside(&gm), [(6, vec![2, 4])], "the parked state stays, with its checkpoints");
+        // A branch keeping two: the live checkpoint at 2 serves, through the copy of the four-token state the slot
+        // holds that `cache_begin` parks first (the slot's state is that copy's: nothing is copied twice).
+        let (_, reused) = gm.prefill_cached(&[1, 2, 30, 31], 0, 2).unwrap();
+        assert_eq!(reused, 2);
+        assert_eq!(live(&gm), [2]);
+        assert_eq!(beside(&gm), [(4, vec![2, 4]), (6, vec![2, 4])]);
+        // The first conversation's next turn takes its six-token state back whole and goes on; its new state
+        // shadows the two shorter ones and inherits their checkpoints.
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13, 14, 15], 0, 8).unwrap();
+        assert_eq!(reused, 6);
+        assert!(live(&gm).is_empty(), "its checkpoints came back with it and, the prompt at its end, went beside its new state");
+        assert_eq!(beside(&gm), [(8, vec![2, 4])], "the longer state replaced the shorter ones and has their checkpoints");
+        // Without `--prompt-cache`: nothing is parked at a prompt's end, the slot keeps its checkpoints live, and a
+        // rewrite resumes from the live one, found again beside the copy of the slot's state `cache_begin` parks.
+        let mut gm = retained_model(&m, 1, 64);
+        gm.prefill_cached(&[1, 2, 3, 4, 5, 6, 13], 0, 6).unwrap();
+        assert_eq!((live(&gm), beside(&gm)), (vec![2, 4], vec![]));
+        let (_, reused) = gm.prefill_cached(&[1, 2, 3, 4, 30, 31], 0, 4).unwrap();
+        assert_eq!(reused, 4, "resumed from the live checkpoint, beside the copy just parked");
+        assert_eq!(live(&gm), [2, 4]);
+        assert_eq!(beside(&gm), [(6, vec![2, 4])]);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A parked state that replaces or shadows another (the same conversation at fewer tokens) inherits its
+    /// checkpoints: their rows are the first rows of the longer state's. Moved, not copied, so each counts once; one
+    /// at a position the new state has a checkpoint at already stays the new state's. A state of another conversation
+    /// inherits nothing.
+    #[test]
+    fn a_longer_state_inherits_the_checkpoints_of_the_one_it_shadows() {
+        let path = write_tiny_qwen3_gguf("inherit");
+        let gg = Gguf::open(&path.0).unwrap();
+        let m = Model::load(&gg).unwrap();
+        let mut gm = GpuModel::load_slots(&m, StubBackend::new(), 64, 4, 0, 1).unwrap();
+        gm.cache_ram = 1 << 20;
+        let ids: Vec<u32> = (100..164).collect();
+        let parked = |ids: &[u32], at: &[usize]| super::super::Parked {
+            ids: ids.to_vec(), owner: 0, sys: false, cvec: false,
+            parts: vec![super::super::PartCopy { ple_prev: [-1, -1], slot: vec![vec![0u8; 100]], kv: vec![] }],
+            checkpoints: at.iter().map(|&n| fake_checkpoint(&ids, n, 10)).collect(),
+        };
+        let at = |gm: &GpuModel<'_>| gm.parked.iter().map(|p| (p.ids.len(), p.checkpoints.iter().map(super::super::Checkpoint::n).collect::<Vec<_>>())).collect::<Vec<_>>();
+        gm.insert_parked(parked(&ids[..10], &[4, 6]));
+        gm.insert_parked(parked(&ids[..20], &[6, 12]));
+        assert_eq!(at(&gm), [(20, vec![4, 6, 12])], "the longer state has the shorter one's; its own at 6 stays its own");
+        assert_eq!(gm.all_checkpoint_bytes(), (10 + 16) + (10 + 24) + (10 + 48), "each once");
+        gm.insert_parked(parked(&ids[..20], &[]));
+        assert_eq!(at(&gm), [(20, vec![4, 6, 12])], "the same state parked again (the copy `unpark` makes) keeps them");
+        gm.insert_parked(parked(&ids[40..50], &[4]));
+        assert_eq!(at(&gm), [(10, vec![4]), (20, vec![4, 6, 12])], "another conversation's state shadows nothing");
     }
 
     #[test]
