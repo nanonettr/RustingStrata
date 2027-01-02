@@ -175,6 +175,10 @@ struct Engine {
     /// load that may take it back (`runner`); not a flag. A load that fails leaves it for the next one.
     #[arg(skip)]
     retained: Option<rusting_strata::gpu_model::Retained>,
+    /// `--nano-checkpoint-cache` (serve only): the load reads the side file of the prompt cache and binds it for the
+    /// writes (`runner`); not a flag of the engine.
+    #[arg(skip)]
+    checkpoint_cache: bool,
     /// Sampling temperature; 0 is greedy [default: the GGUF's `general.sampling.temp`, else 0].
     #[arg(long, value_parser = range(0.0, f32::MAX, false))]
     temp: Option<f32>,
@@ -678,6 +682,13 @@ struct Hosting {
     /// same model and settings takes them back instead of reading `--prompt-cache`; any other load drops them.
     #[arg(long)]
     nano_keep_cache_on_unload: bool,
+    /// Save the context checkpoints of the cached conversations too: beside each prompt cache file
+    /// (`--prompt-cache`), a `<name>.stratackpt` file with the checkpoints of the newest parked states, written
+    /// whenever the prompt cache is written under `--nano-auto-save-cache` and read with it at a load. A request
+    /// that rewrites a conversation then resumes from its checkpoint after a restart or an unload, as it does while
+    /// the model stays loaded. Needs `--prompt-cache` and `--nano-auto-save-cache`.
+    #[arg(long)]
+    nano_checkpoint_cache: bool,
     /// The model name in `/v1/models` and in the replies, whatever file is loaded [default: the file name]. Clients
     /// configured for this name keep working when another model is loaded.
     #[arg(long)]
@@ -1561,6 +1572,8 @@ impl Engine {
             g.cache_ram = 2048 << 20;
         }
         g.set_ctx_checkpoints(self.ctx_checkpoints, self.checkpoint_min_step);
+        // `--nano-checkpoint-cache`: the side file of the prompt cache is read with it below and written with it.
+        g.checkpoint_cache = self.checkpoint_cache;
         let path = self.prompt_cache.as_ref().map(|p| prompt_cache_path(p, model));
         match self.retained.take() {
             // `--nano-keep-cache-on-unload`: the set a load of this identity handed over goes back in; the file is
@@ -4508,6 +4521,16 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
                 }
             }
             let routed = std::sync::Arc::new(routed);
+            // `--nano-checkpoint-cache` has no file without `--prompt-cache`, and none written while a request runs
+            // without the policy that defers the writes: it is refused, with the reason, rather than silently idle.
+            if let Some(why) = nano_checkpoint_cache_refusal(host.nano_checkpoint_cache, host.nano_auto_save_cache,
+                engine.prompt_cache.is_some() || routed.iter().any(|r| r.engine.prompt_cache.is_some()))
+            {
+                anyhow::bail!("{why}");
+            }
+            if host.nano_checkpoint_cache {
+                say!("checkpoint cache: on (--nano-checkpoint-cache): each prompt cache file gets a .stratackpt file beside it with the context checkpoints of its conversations, written when the prompt cache is and read with it at a load");
+            }
             if host.nano_auto_save_cache.is_some() && engine.prompt_cache.is_none() && routed.iter().all(|r| r.engine.prompt_cache.is_none()) {
                 say!("note: --nano-auto-save-cache writes nothing without --prompt-cache");
             }
@@ -4849,7 +4872,7 @@ fn run(cmd: Cmd) -> anyhow::Result<()> {
             let s = Serving { rx: rx.into(), waiting, stop, addr, allowed_hosts, keys, usage, max_tokens: host.max_tokens.unwrap_or(usize::MAX), dir, model: model.clone(), extra,
                 dl: Default::default(), stats, opts: Default::default(), idle: host.auto_unload.map(Duration::from_secs).into(), asleep: Default::default(), parked: Default::default(), alias: host.alias,
                 auto_save: host.nano_auto_save_cache.map(Duration::from_secs), writing,
-                keep_cache: host.nano_keep_cache_on_unload, retained: Default::default(),
+                keep_cache: host.nano_keep_cache_on_unload, checkpoint_cache: host.nano_checkpoint_cache, retained: Default::default(),
                 slot_dir: host.slot_save_path, #[cfg(feature = "cvec")] cvec_on: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(!engine.cvec_off)), #[cfg(feature = "cvec")] cvec_meta: Default::default(), routed, base: engine.clone() };
             // The model to load next and the /api/load request waiting for the outcome (none for --model).
             let mut next = model.map(ModelTarget::file).or(load).map(|p| (p, None));
@@ -6780,6 +6803,9 @@ struct Serving {
     /// `--nano-keep-cache-on-unload`: a model that is unloaded hands its parked states and checkpoints over to
     /// `retained` instead of dropping them, and the next load of the same identity takes them back.
     keep_cache: bool,
+    /// `--nano-checkpoint-cache`: every load reads the side file of its prompt cache and writes it with the prompt
+    /// cache (`Engine::checkpoint_cache`, set by `serve_model` before the runner is built).
+    checkpoint_cache: bool,
     /// The prompt cache kept while no model is loaded (`GpuModel::take_retained`), with the identity it was taken
     /// in; the next `serve_model` hands it to the load (`Engine::retained`), and until then the idle write and the
     /// stop write write it (`save_retained_when_idle`, `save_retained_before`).
@@ -7774,6 +7800,7 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
         // `--nano-keep-cache-on-unload`: the set the server kept goes to the load that may take it back; one that
         // fails leaves it for the next, and a runner that took none (CPU) does not keep it.
         engine.retained = s.retained.lock().unwrap().take();
+        engine.checkpoint_cache = s.checkpoint_cache;
         let run = engine.text_runner(&m, model);
         if run.is_err() { *s.retained.lock().unwrap() = engine.retained.take(); }
         engine.retained = None;
@@ -7904,6 +7931,16 @@ fn serve_model(target: &ModelTarget, mut engine: Engine, s: &Serving, w: &mut Op
 /// next load: the two unloads (`POST /api/unload`, `--auto-unload`) and another model's load, which takes the set
 /// back or drops it with one write to its own file (`runner`). A stop ends the process.
 fn keeps_prompt_cache(next: &Next) -> bool { !matches!(next, Next::Stop) }
+
+/// `--nano-checkpoint-cache` needs `--prompt-cache` (its file lies beside the prompt cache's) and
+/// `--nano-auto-save-cache` (the side file is written right after the prompt cache, which without that policy is
+/// written while requests run, after every park): why the server refuses to start, or `None`.
+fn nano_checkpoint_cache_refusal(on: bool, auto_save: Option<u64>, prompt_cache: bool) -> Option<&'static str> {
+    if !on { return None }
+    if !prompt_cache { return Some("--nano-checkpoint-cache needs --prompt-cache: the checkpoint file is written beside the prompt cache file") }
+    if auto_save.is_none() { return Some("--nano-checkpoint-cache needs --nano-auto-save-cache: the checkpoint file is written when the prompt cache is, which that policy defers to moments when nothing is served") }
+    None
+}
 
 /// The side panel's device memory, expert cache and MTP counts, and every slot's record for `GET /slots`.
 fn checkpoint_profiles(g: &GpuModel) {
@@ -11154,6 +11191,41 @@ mod prompt_cache_path_tests {
         assert!(keeps(&Next::Unload(stream())), "POST /api/unload");
         assert!(keeps(&Next::Load(ModelTarget::file(std::path::PathBuf::from("m.gguf")), stream())), "another model loads: the next load takes the set back or writes it once and drops it");
         assert!(keeps(&Next::Wake(ModelTarget::file(std::path::PathBuf::from("m.gguf")))), "a chat names another model: the same");
+    }
+
+    /// `--nano-checkpoint-cache`: off unless given; given, it needs `--prompt-cache` and `--nano-auto-save-cache`, and
+    /// the server says which is missing. The side file's name follows the prompt cache's, and its temporary name on a
+    /// write is never the prompt cache's.
+    #[test]
+    fn nano_checkpoint_cache_is_off_unless_given_and_needs_prompt_cache_and_auto_save() {
+        let parse = |args: &[&str]| match Cli::try_parse_from(["rustingstrata", "serve"].into_iter().chain(args.iter().copied())).unwrap() {
+            Cli { cmd: Some(Cmd::Serve { host, .. }), .. } => host.nano_checkpoint_cache, _ => panic!("expected serve"),
+        };
+        assert!(!parse(&[]), "off: checkpoints never reach disk");
+        assert!(parse(&["--nano-checkpoint-cache"]));
+        let refuse = super::nano_checkpoint_cache_refusal;
+        assert_eq!(refuse(false, None, false), None, "not given: nothing to refuse");
+        assert_eq!(refuse(true, None, false), Some("--nano-checkpoint-cache needs --prompt-cache: the checkpoint file is written beside the prompt cache file"));
+        assert_eq!(refuse(true, Some(300), false), Some("--nano-checkpoint-cache needs --prompt-cache: the checkpoint file is written beside the prompt cache file"), "--prompt-cache first");
+        assert!(refuse(true, None, true).is_some_and(|w| w.starts_with("--nano-checkpoint-cache needs --nano-auto-save-cache")), "without the policy the side file would be written while requests run");
+        assert!(refuse(true, Some(0), true).is_none(), "0 is a policy: only the writes before a stop and a drop");
+        assert_eq!(refuse(true, Some(300), true), None);
+        let side = rusting_strata::gpu_model::checkpoint_cache_path;
+        let dir = std::env::temp_dir().join(format!("strata_ckpt_side_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        // Directory mode: beside the per-model prompt cache file.
+        std::fs::create_dir_all(&dir).unwrap();
+        let pc = prompt_cache_path(&dir, Path::new("/models/Qwen3-8B-Q4_K_M.gguf"));
+        let ck = side(&pc);
+        assert_eq!(ck.parent(), pc.parent());
+        assert_eq!(ck.file_name().unwrap().to_str().unwrap().replace(".stratackpt", ".stratapc"), pc.file_name().unwrap().to_str().unwrap());
+        // Single-file mode: the extension is replaced; any other path gets the suffix appended.
+        assert_eq!(side(Path::new("/tmp/x/model.stratapc")), PathBuf::from("/tmp/x/model.stratackpt"));
+        assert_eq!(side(Path::new("/tmp/x/model.bin")), PathBuf::from("/tmp/x/model.bin.stratackpt"));
+        assert_eq!(side(Path::new("/tmp/x/model")), PathBuf::from("/tmp/x/model.stratackpt"));
+        let tmp = |p: &Path| { let mut t = p.as_os_str().to_os_string(); t.push(".tmp"); PathBuf::from(t) };
+        assert_ne!(tmp(&pc), tmp(&ck), "the two temporary names cannot collide");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
